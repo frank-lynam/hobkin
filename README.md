@@ -145,7 +145,8 @@ the next; F2 in hearthside), and `hobkin chat ID --show tools` starts there
 (`--full` is `--show full`).
 
 **For the full editor, install [hearthside](https://github.com/frank-lynam/hearthside)**
-beside hobkin (`pip install hearthside`, or `pip install "hobkin[chat]"`; `hobkin[all]` brings lorewell too):
+beside hobkin (`pip install hearthside`, or `pip install "hobkin[chat]"`; `hobkin[all]` brings lorewell too; both are
+the standard library only, like hobkin, so nothing third-party comes with them):
 Enter sends, Alt+Enter (or Shift+Enter, where the terminal tells them apart)
 starts a new line, a paste lands as one block you can edit before sending,
 output appears above what you're typing and never through it, a status bar
