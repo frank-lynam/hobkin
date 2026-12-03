@@ -186,7 +186,7 @@ tmux, or a systemd user service.
 
 | File | What it is |
 |---|---|
-| `in` | A named pipe. `echo text > in` sends a message. A write waits until the agent is running; `hobkin send ID text` queues it instead. |
+| `in` | A named pipe. `echo text > in` sends a message. A write waits until the agent is running; `hobkin send ID text` queues it instead. Sent by another hobkin, it starts `[from NAME]` (hobkin adds it), and every hobkin's instructions name the others here and how to reach them (outside safe mode, whose commands can't write to another's folder). |
 | `out` | Everything it says and does since the last compaction, with timestamps: messages, commands, output. At each compaction it's moved to `archive/` and starts afresh. `tail -F out` |
 | `context.jsonl` | Exactly what the model is sent: line 1 is the system prompt, then one message per line. Rewritten after every change. |
 | `MEMORY.md` | The agent's own notes. Part of its instructions on every turn, and kept when the conversation is compacted. Past 24 KB (`memory_bytes`; about 6k tokens), it's told to cut it back to about 14 KB in one go (a 40% margin, so it isn't nagged again for a line or two; told once, not on every edit). Limits are in bytes, not lines: bytes are what it costs in every call, and `wc -c` shows where it stands. With the field lore on, it holds only the agent's own (who it works for, its promises, open threads, its people's rules: what has to be in view every step), the world's facts go to the lore, and its limit is 8 KB (`memory_bytes_with_lore`). |

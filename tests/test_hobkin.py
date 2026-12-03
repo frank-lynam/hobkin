@@ -85,6 +85,16 @@ try:
               out_.index("agent> Done. Output was") < out_.index("aside> "), out_[-400:])
         check(f"[{api}] model key hidden from the shell", "KEY=unset" in open(d + "/out").read())
         if api == "anthropic":
+            os.makedirs(h + "/zbodkin", exist_ok=True)              # a neighbour (not running): its folder is enough
+            r = subprocess.run([sys.executable, HOB, "send", "zbodkin", "hello neighbour"],
+                               env={**os.environ, "HOBKIN_HOME": h, "HOBKIN_ID": aid}, capture_output=True, text=True)
+            queued = read_or_empty(h + "/zbodkin/queue")
+            say(d, "run: echo neighbours"); wait_for(d, "Output was: neighbours")
+            sysp = json.dumps(ctx(d)[0])
+            check("[neighbours] the prompt names the other hobkins here and how to reach them; a send from a hobkin says who it's from",
+                  "zbodkin" in sysp and "own workspace" in sysp and "send NAME" in sysp and f"[from {aid}] hello neighbour" in queued,
+                  (queued, sysp[-1200:]))
+            shutil.rmtree(h + "/zbodkin")
             say(d, "one-by-one: 5")                           # a model making its calls one reply at a time
             for _ in range(100):
                 texts = [b.get("text", "") for m in ctx(d) if m["role"] == "user" for b in m["content"] if isinstance(b, dict)]

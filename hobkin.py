@@ -81,7 +81,7 @@ message. Or run the file directly: python3 hobkin.py ... More: https://github.co
 
 from __future__ import annotations
 
-__version__ = "0.7.5"
+__version__ = "0.7.6"
 
 import email.utils
 import base64
@@ -1175,7 +1175,16 @@ OWN_FILES = ("# Your own files\n\nYour folder: {dir} ($HOBKIN_DIR).\n"
              "eaveswatch: one file each, with the same map; `python3 -c 'import NAME; print(NAME.__file__)'` finds "
              "it). Your instructions and skills say what to do and why; the code says how. Read it; changing it "
              "is for whoever maintains it.\n"
-             "{lore}\n{family}")
+             "{neighbours}\n{lore}\n{family}")
+# The other hobkins on this machine: a few lines so they can work together from the start
+NEIGHBOURS = ("- **The other hobkins here** ({names}; `python3 $HOBKIN_SELF list` for what each is doing): each has its "
+              "own folder in {home} and its own workspace (`work/`). Work in yours; read theirs, never change it. "
+              "{send}A message that starts `[from NAME]` came from hobkin NAME, not from your person. Their logs "
+              "(`{home}/NAME/out`) show what they've said and done.")
+NEIGHBOURS_SEND = ("To tell one something: `python3 $HOBKIN_SELF send NAME \"...\"` (it's marked as from you, and "
+                   "waits for them if they aren't running); answer one the same way. ")
+NEIGHBOURS_SAFE = ("In safe mode you can't message them (your commands write only in your workspace): ask your person "
+                   "to pass it on. ")
 FIELD_LORE_OFFER = ("- **The field lore isn't installed** (`{pip}`): with it, hobkins here keep and recall what they learn "
                     "about people, code bases and setups, across conversations and machines. Mention it once, when it would "
                     "help; if they want it, {how} (it switches on within a minute).")
@@ -3213,8 +3222,11 @@ class Agent:
                                            how="give them that command to run" if safe else "install it yourself")
         else:
             lore = ""
+        others = [a for a in agent_ids() if a != getattr(self, "id", None)] if not getattr(self, "brownie_of", None) else []
+        neighbours = NEIGHBOURS.format(names=", ".join(others[:12]) + (", ..." if len(others) > 12 else ""), home=HOME,
+                                       send=NEIGHBOURS_SAFE if safe else NEIGHBOURS_SEND) if others else ""
         parts.append(OWN_FILES.format(
-            dir=self.dir, shared=SHARED, files=", ".join(order) or "none yet",
+            dir=self.dir, shared=SHARED, files=", ".join(order) or "none yet", neighbours=neighbours,
             editing=OWN_FILES_SAFE if safe else OWN_FILES_FREE.format(shared=SHARED), lore=lore,
             family=FAMILY.format(lorewell=pip_install("lorewell"), eaveswatch=pip_install("eaveswatch"))))
         parts.append(FORMATTING)
@@ -6266,6 +6278,9 @@ def cmd_send(agent_id, text):
     d = os.path.join(HOME, valid_id(agent_id))
     if not os.path.isdir(d):
         sys.exit(f"hobkin: no agent {agent_id}")
+    me = os.environ.get("HOBKIN_ID")                     # sent by another hobkin (its commands carry its id): say so
+    if me and me != agent_id and not text.startswith("[from "):
+        text = f"[from {me}] {text}"
     if is_running(d):
         try:
             fd = os.open(os.path.join(d, "in"), os.O_WRONLY | os.O_NONBLOCK)
