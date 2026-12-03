@@ -916,10 +916,10 @@ try:
     check("[chat] the wrap-up asks for chores without a running commentary, a wrong report corrected in a line",
           "Correction:" in hb.WRAP_UP and "your report stands" in hb.WRAP_UP)
     talk = hb.chat_view(["2026-10-24 10:00:07 agent> Run this:", "    ```bash", "    cd /srv && make", "    ```",
-                         "2026-10-24 10:00:08 $> ls", "2026-10-24 10:00:09 => (exit code 0)", "    a.txt"],
+                         "    Then check it.", "2026-10-24 10:00:08 $> ls", "2026-10-24 10:00:09 => (exit code 0)", "    a.txt"],
                         "\0", True, {}, False, "s1")
-    check("[chat] talk prints flush left (code copies as written); tool output keeps its indent",
-          talk[1:4] == ["```bash", "cd /srv && make", "```"] and "    a.txt" in talk, talk)
+    check("[chat] prose keeps its indent under the name; code is flush left, full width (it copies as written); tool output keeps its indent",
+          talk[1:5] == ["```bash", "cd /srv && make", "```", "    Then check it."] and "    a.txt" in talk, talk)
     blocks = hb.code_blocks(["2026-10-24 10:00:07 agent> Run:", "    ```bash", "    cd /srv && make", "      indented", "    ```",
                              "2026-10-24 10:00:08 frank> ```", "    not the agent's", "    ```",
                              "2026-10-24 10:00:09 agent> and", "    ```", "    two", "    ```"])
@@ -1924,6 +1924,7 @@ try:
     check("[chore] the watch stays quiet while all's well (no model calls)", "woken by" not in open(d + "/out").read())
     open(os.path.join(yard, "a.litter"), "w").write("x"); open(os.path.join(yard, "b.litter"), "w").write("x")
     wait_for(d, "woken by the watch", 30)
+    wait_for(d, "pieces of litter in", 15, file="context.jsonl")   # (logged a moment before it's in the context)
     check("[chore] something to do: the watch wakes it with what it printed", f"2 pieces of litter in {yard}" in open(d + "/context.jsonl").read()
           and "woken by your watch (`spells/check.sh`)" in open(d + "/context.jsonl").read())
     # a second chore alongside, with a secret setting: in secrets.env, never in config or the model's sight

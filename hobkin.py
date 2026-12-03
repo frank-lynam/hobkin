@@ -81,7 +81,7 @@ message. Or run the file directly: python3 hobkin.py ... More: https://github.co
 
 from __future__ import annotations
 
-__version__ = "0.7.4"
+__version__ = "0.7.5"
 
 import email.utils
 import base64
@@ -254,9 +254,10 @@ DEFAULT_CONFIG = {
         "client_cert": None,
         "search_url": "https://html.duckduckgo.com/html/",
     },
-    "idle_prompt": ("Nothing on? Check your work sources (your skills say where) and grab the next piece of "
-                    "work. Nothing there either: end your turn quietly; you'll be woken when something comes in."),
-    "idle_seconds": 60,
+    # Off: each nudge is a request, and a work system that has news wakes the agent itself (wake, inbox: the
+    # hearthboard chore sets both). Set a prompt (and idle_seconds) to have an idle agent nudged to look for work.
+    "idle_prompt": None,
+    "idle_seconds": 300,
     "bash_timeout": 600,       # default seconds per command (an agent can ask for longer)
     "output_limit": 30000,     # characters of command output kept (head + tail)
     "compact_at": 0.8,         # compact when the context passes this share of the window, wherever it is
@@ -941,9 +942,8 @@ HOT_TAKE_CHAT = ("[hobkin: a task or an idea? Start your reply with a hot take: 
 
 FORMATTING = ("# Formatting\n\nPeople read you in a terminal that colours your replies: put file names, paths, "
               "commands, ids and other names of things in `backticks`, and the key point in **bold**. Use those "
-              "two, not colour codes. Your replies sit flush left, so a long one reads as a wall of text: keep "
-              "paragraphs short (two to four sentences), put a blank line between them, and use a short list for "
-              "several parallel items.")
+              "two, not colour codes. A long reply reads as a wall of text in a terminal: keep paragraphs short "
+              "(two to four sentences), put a blank line between them, and use a short list for several parallel items.")
 
 BATCHING = ("# Fewer, fuller replies: this matters\n\nEvery reply you send is one request, and requests are what "
             "your people pay for and what's rate-limited, not their size: ten replies with one tool call each cost ten "
@@ -6100,8 +6100,6 @@ class Agent:
                     self.poll_input(min(1.0, self.next_reminder_in() or 1.0))
                     continue
                 prompt, every = self.cfg.get("idle_prompt"), float(self.cfg.get("idle_seconds") or 300)
-                if prompt == DEFAULT_CONFIG["idle_prompt"] and not self.has_work_system():
-                    prompt = None        # the default points at work sources, and there are none: nothing to nag about
                 # No nagging while it's set its own next wake-up, or while someone's talking with it
                 quiet = bool(prompt) and (self.scheduled() or time.time() - self.last_direct < CHAT_QUIET)
                 if quiet:
@@ -6477,11 +6475,12 @@ def chat_view(lines: list[str], own: str, level, st: dict, color: bool = False, 
             if who in TOOL_WHO or who in ("hobkin", "tidy"):    # tool output and notices keep their indent
                 shown.append(ANSI["dim"] + line + ANSI["off"] if color else line)
                 continue
-            line = line[4:]                              # talk: flush left, so code copies exactly as written
-            if line.lstrip().startswith("```"):
+            if line[4:].lstrip().startswith("```"):     # code: flush left (full width), so it copies as written
                 st["fence"] = not st.get("fence")
-                line = ANSI["dim"] + line + ANSI["off"] if color else line
-            elif color and not st.get("fence"):          # code is left as written (hearthside colours it)
+                line = ANSI["dim"] + line[4:] + ANSI["off"] if color else line[4:]
+            elif st.get("fence"):
+                line = line[4:]                          # (hearthside colours it)
+            elif color:                                  # prose keeps its indent, so each message reads as one
                 line = paint(line)
             shown.append(line)
     return shown
@@ -6706,7 +6705,7 @@ def chat_terminal(agent_id, d, fifo, recent, new_lines, color=False, view=None):
             extra = {"status": status, "history": history + "-hearthside", "local": local,
                      "commands": {c: line for c, (_, line, _) in COMMAND_HELP.items()},
                      "backlog": lambda: chat_view(read(os.path.join(d, "out")).splitlines(), "\0", view["level"], {},
-                                                  False, agent_id),     # PgUp: since its last compaction
+                                                  color, agent_id, (operator_label(load_config(d)), chat_rule(color))),   # PgUp: since compaction
                      "arguments": {"/model": lambda: model_choices(d),
                                    "/show": lambda: [(n, SHOWS[n]) for n in CHAT_LEVELS],
                                    "/help": lambda: [(c[1:], line) for c, (_, line, _) in COMMAND_HELP.items()]}}

@@ -131,8 +131,8 @@ In a terminal it's in colour, so things are easy to find when you scroll back:
 its name in magenta, file names, paths and `code` in green, **bold** in
 bold, links underlined (agents are asked to put names of things in backticks
 for this). Piped, or with `NO_COLOR` set, it's plain text. Its replies appear as
-they come, each message flush left under its name, so a code block copies out
-exactly as the agent wrote it; `/copy` puts its last code block on your
+they come, each message indented under its name, its code blocks flush left at
+full width, so one copies out exactly as the agent wrote it; `/copy` puts its last code block on your
 clipboard (`/copy 2`, the one before; a shell command split over lines with
 `\` comes out as one line, ready to paste; it goes through the terminal, so it
 works over ssh, and in tmux with `set -g set-clipboard on`). What it shows is up to you, at four levels: `talk` (the default: what's
@@ -1024,13 +1024,13 @@ hobkin service remove tickets-1   # stop it and take it off boot
 
 ## Waking up when idle
 
-Hobkins don't nap. After `idle_seconds` (60) of quiet, an idle agent gets
-`idle_prompt`, labelled `[from hobkin: idle prompt]`. The default is "You're
-idle. Unacceptable! Grab work from your work sources, or hunt for something
-useful to do." It stays quiet while the agent has a reminder set or a background
-job running. Set `idle_prompt` to `null` to let it rest until a message or
-reminder arrives. Each nudge is a model call, so pair a short `idle_seconds`
-with a `requests_per_minute` you're happy with.
+An idle agent rests until a message, a reminder or its work system wakes it
+(`wake` and `inbox` below; the hearthboard chore sets both up). To have it
+nudged instead, set `idle_prompt` (say, "Check your work sources and grab the
+next piece of work") and `idle_seconds` (default 300): after that long quiet it
+gets the prompt, labelled `[from hobkin: idle prompt]`. It stays quiet while the
+agent has a reminder set or a background job running. Each nudge is a model
+call, which is why it's off by default.
 
 **Or let a script keep watch.** With `"wake": {"command": "spells/check.sh",
 "every": "5m"}`, hobkin runs that command while the agent is idle (in its
