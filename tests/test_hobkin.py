@@ -84,6 +84,19 @@ try:
         check(f"[{api}] what it says in the wrap-up, after its report, is an aside (chat hides it by default)",
               out_.index("agent> Done. Output was") < out_.index("aside> "), out_[-400:])
         check(f"[{api}] model key hidden from the shell", "KEY=unset" in open(d + "/out").read())
+        if api == "anthropic":
+            say(d, "one-by-one: 5")                           # a model making its calls one reply at a time
+            for _ in range(100):
+                texts = [b.get("text", "") for m in ctx(d) if m["role"] == "user" for b in m["content"] if isinstance(b, dict)]
+                if any("replies in a row with one tool call each" in t for t in texts) and "chain-5" in open(d + "/out").read():
+                    break
+                time.sleep(0.2)
+            nudges = sum("replies in a row with one tool call each" in t for t in texts)
+            check("[batching] replies with one tool call each, four in a row: hobkin says so, once a turn", nudges == 1, nudges)
+            say(d, "run: echo summary && echo long-summary")  # its report comes only after the wrap-up check
+            wait_for(d, "All tests pass now")
+            tail = open(d + "/out").read().split("echo summary")[-1]
+            check("[chat] a summary given at the wrap-up is talk, not an aside", "agent> Here's what I did:" in tail, tail[-500:])
         # the shell keeps its folder between calls (and says where it is)
         say(d, "run: mkdir -p sub/deeper && cd sub/deeper")
         wait_for(d, "now in sub/deeper/ in your workspace")
@@ -235,7 +248,10 @@ try:
               and any(n.startswith("out-") and "up:" in open(f"{d}/archive/{n}").read() for n in os.listdir(d + "/archive")), out[:300])
         check(f"[{api}] context size known ({st.get('context_source')})", st.get("context_tokens") == 12000, st)
         check(f"[{api}] handoff note points at the archive", "Your whole earlier conversation is saved in" in open(d + "/context.jsonl").read())
-        check(f"[{api}] request survives compaction", f"seq 1 {last_n}" in open(d + "/context.jsonl").read() or str(last_n) in open(d + "/out").read().split("compacted; note")[-1])
+        logs = [d + "/out"] + [f"{d}/archive/{n}" for n in os.listdir(d + "/archive") if n.startswith("out-")]
+        check(f"[{api}] request survives compaction (in the context, or answered after a compaction, in any log: a later "
+              "compaction can archive the answer)", f"seq 1 {last_n}" in open(d + "/context.jsonl").read() or any(
+                  str(last_n) in seg for f in logs for seg in read_or_empty(f).split("compacted; note")[1:]))
         for _ in range(100):                                   # let the last turn finish first
             if json.load(open(d + "/state.json")).get("status") == "idle": break
             time.sleep(0.2)

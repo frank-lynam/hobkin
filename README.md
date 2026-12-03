@@ -138,7 +138,8 @@ clipboard (`/copy 2`, the one before; a shell command split over lines with
 works over ssh, and in tmux with `set -g set-clipboard on`). What it shows is up to you, at four levels: `talk` (the default: what's
 said, and hobkin's notices that matter), `chores` (and housekeeping: the field
 lore and its librarian, compaction, idle prompts, and what the agent says while
-it does its after-report chores, so its report isn't buried under them), `tools`
+it does its after-report chores, a line or two each, so its report isn't buried under them; a summary it
+gives then is shown), `tools`
 (and what it runs, without the output) and `full` (everything, failed commands
 in red, as the `out` file has it). `/show LEVEL` switches as you go (alone, to
 the next; F2 in hearthside), and `hobkin chat ID --show tools` starts there
@@ -1127,6 +1128,8 @@ behaviour matters:
 - **When a working turn ends,** there's one wrap-up check: did you report where
   the people are, any bloopers, more work to grab? It's sent once per turn, so
   it can't loop.
+- **One tool call a reply, again and again** (four in a row) gets one reminder a
+  turn that each reply is a request: batch what doesn't depend on the last result.
 
 **Busy or self-managing agents get no chatter.** If the agent has set up its own
 next wake-up (a reminder, or a background job still running), the hot take, the

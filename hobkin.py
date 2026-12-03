@@ -81,7 +81,7 @@ message. Or run the file directly: python3 hobkin.py ... More: https://github.co
 
 from __future__ import annotations
 
-__version__ = "0.7.3"
+__version__ = "0.7.4"
 
 import email.utils
 import base64
@@ -725,7 +725,11 @@ FIELD_LORE_TOOL = {
                     "environments, across conversations and agents. Search it before digging for how things are done "
                     "here. File what will still be true and useful in a month, to another hobkin (general understanding: "
                     "no paths, line numbers, today's bug or secrets); a topic written again is updated. People go under "
-                    "people/<login>/; alias joins their other names."),
+                    "people/<login>/; alias joins their other names. A fact or two: file them yourself, in ONE call "
+                    "(entries for several). Anything bigger (filing what a piece of work taught you, reorganising, "
+                    "folding or correcting several topics, a survey of what's there) is librarian's work: hand it to a "
+                    "brownie (\"you're the librarian of the field lore: ...\", what to file or fix and why) and carry "
+                    "on. That's one call of yours instead of many, on the cheaper model."),
     "input_schema": {"type": "object", "properties": {
         "action": {"type": "string", "enum": ["search", "read", "topics", "remember", "forget", "alias"]},
         "query": {"type": "string"},
@@ -937,12 +941,23 @@ HOT_TAKE_CHAT = ("[hobkin: a task or an idea? Start your reply with a hot take: 
 
 FORMATTING = ("# Formatting\n\nPeople read you in a terminal that colours your replies: put file names, paths, "
               "commands, ids and other names of things in `backticks`, and the key point in **bold**. Use those "
-              "two, not colour codes.")
+              "two, not colour codes. Your replies sit flush left, so a long one reads as a wall of text: keep "
+              "paragraphs short (two to four sentences), put a blank line between them, and use a short list for "
+              "several parallel items.")
 
-BATCHING = ("# Fewer, fuller replies\n\nEvery reply you send is one request, and requests are what's rate-limited, "
-            "not their size. So do independent things together: several tool calls in one reply (read three files "
-            "at once, or a read_file plus a grep), or one bash command that does several things (`cat a.py b.py`, "
-            "`ls src tests`, `grep -n name *.py`). Wait for a result only when your next step depends on it.")
+BATCHING = ("# Fewer, fuller replies: this matters\n\nEvery reply you send is one request, and requests are what "
+            "your people pay for and what's rate-limited, not their size: ten replies with one tool call each cost ten "
+            "times one reply with ten calls. So put every call you already know you'll need into the same reply: read "
+            "three files at once, a read_file plus a grep plus an ls, several edits to different places, the test run "
+            "and the lint. Or one bash command that does several things (`cat a.py b.py`, `ls src tests`, "
+            "`grep -n name *.py`). Before you send a reply with one call, ask what else you'll need whatever it "
+            "returns, and add it. Wait for a result only when your next step truly depends on it.")
+
+# After several replies in a row with a single tool call each (once a turn)
+ONE_AT_A_TIME = ("[hobkin: that's {n} replies in a row with one tool call each, and each reply is a request your "
+                 "people pay for. If they didn't each need the last one's result, batch: put every call you already "
+                 "know you'll need into one reply.]")
+SINGLE_RUN = 4
 
 NO_WORK_SYSTEM = ("# Where your work comes from\n\nYou have no skills, so no work system (no tracker, no queue). "
                   "Your work is what people ask you for here. Do it, report, and then end your turn and wait for "
@@ -2440,6 +2455,7 @@ class Agent:
         self.turn_said = ""                # what the agent has said this turn (for "plan before changing files")
         self.step_done = False             # a goal step was just ticked: a good moment to compact
         self.after_report = False          # after its report: the wrap-up's chores (its words logged as "aside")
+        self.single_run, self.single_sent = 0, False   # replies in a row with one tool call each (ONE_AT_A_TIME)
         self.half_warned = False           # told once per context that it's half full
         self.idle_compact_tried = False
         self.plan_checked = False
@@ -5229,7 +5245,8 @@ class Agent:
         if self.push_on():                          # stopped with the goal unfinished
             return True
         if bool(self.turn_used_tools) and not self.scheduled() and self.nudge_once("wrap_up_sent", WRAP_UP):
-            self.after_report = True                # its report's given: what follows is chores, quiet in the chat
+            self.after_report = bool(said.strip())  # its report's given: what follows is chores, quiet in the chat
+                                                    # (no report yet: what it says next is the report, and shown)
             return True
         return False
 
@@ -5742,7 +5759,8 @@ class Agent:
         if record:                         # people's messages and hobkin's notices, in an incident's timeline
             self.timeline("told: " + clip(" ".join(text.split()), 400, 100))
         self.turn_used_tools = self.wrap_up_sent = self.voice_sent = self.continue_sent = False   # a new turn
-        self.announce_sent = self.after_report = False
+        self.announce_sent = self.after_report = self.single_sent = False
+        self.single_run = 0
         (self.state.get("goal") or {}).pop("waiting", None)                 # someone's said something: on we go
         self.turn_said, self.plan_checked, self.idle_compact_tried = "", False, False
         self.plan_carried = False
@@ -5877,7 +5895,8 @@ class Agent:
         self.save_context()
         for b in blocks:
             if b.get("type") == "text":
-                quiet = self.after_report and not b["text"].lstrip().lower().startswith("correction")
+                quiet = self.after_report and not b["text"].lstrip().lower().startswith("correction") \
+                    and len(b["text"].strip()) < ASIDE_MAX and b["text"].strip().count("\n") < 2   # a summary is talk
                 self.log("aside" if quiet else "agent", b["text"])     # after-report chores: chat hides them
                 self.turn_said += "\n" + b["text"]
                 self.timeline("said: " + clip(" ".join(b["text"].split()), 400, 100))
@@ -5921,6 +5940,10 @@ class Agent:
             results.append({"type": "text", "text": FRONT_DESK_DONE.format(who=who, text=text, reply=reply,
                                                                           where=where, posted=posted)})
         self.answered = []
+        self.single_run = self.single_run + 1 if len(calls) == 1 else 0     # one call a reply, again and again: say so
+        if self.single_run >= SINGLE_RUN and not getattr(self, "single_sent", False):
+            self.single_sent = True
+            results.append({"type": "text", "text": ONE_AT_A_TIME.format(n=self.single_run)})
         for text in self.pending:
             results.append({"type": "text", "text": self.from_operator(text, busy=True)})
             self.timeline(f"told (while working), by {self.who}: " + clip(" ".join(text.split()), 400, 100))
@@ -6359,6 +6382,8 @@ TOOL_WHO = ({"$", "=", "job", "reminder", "hold", "notify"} | {t["name"] for t i
 # Housekeeping (chat hides it until you ask): hobkin's own chores ("tidy": the field lore and its librarian,
 # compaction, idle prompts, receipts), and what the agent says while it does its after-report chores ("aside")
 QUIET_WHO = {"tidy", "aside"}
+# An aside is a line or two of wrap-up commentary; anything longer after the report (a summary it gives then) is talk
+ASIDE_MAX = 240
 # What the chat shows, least to most: talk; and housekeeping; and what it ran (no output); everything
 CHAT_LEVELS = ("talk", "chores", "tools", "full")
 

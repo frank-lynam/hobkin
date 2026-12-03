@@ -142,6 +142,14 @@ class H(BaseHTTPRequestHandler):
                       body.get("tool_choice", {}).get("type") == "any")
             if lz:
                 kind, val = lz
+            everything = "\n".join(last_text(m["content"]) for m in msgs if m["role"] == "user")
+            m = re.search(r"one-by-one: (\d+)", everything)       # a model that makes its calls one reply at a time
+            done = sum(1 for x in msgs if x["role"] == "assistant" for b in x["content"]
+                       if b["type"] == "tool_use" and str(b["input"].get("command", "")).startswith("echo chain-"))
+            if m and done < int(m.group(1)) and "wrap-up check" not in last_text(last):
+                kind, val = "tool", ("bash", {"command": f"echo chain-{done + 1}"})
+            if "long-summary" in everything and "[hobkin: wrap-up check!" in last_text(last):   # its summary, given late
+                kind, val = "text", "Here's what I did:\n\n- read the files\n- fixed the bug\n\nAll tests pass now, and the change is pushed."
             if kind == "multi":
                 content = [{"type": "text", "text": "**What would:** these."}] + [
                     {"type": "tool_use", "id": f"toolu_{len(msgs)}_{i}", "name": n, "input": inp} for i, (n, inp) in enumerate(val)]
