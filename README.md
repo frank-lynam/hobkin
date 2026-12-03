@@ -9,27 +9,21 @@ little hob, the house spirit that does the chores while the house sleeps.)
 
 Anywhere with Python 3.9+ (Linux or another POSIX system). Nothing to install:
 
-```sh
-curl -O https://raw.githubusercontent.com/frank-lynam/hobkin/main/hobkin.py
-python3 hobkin.py https://openrouter.ai/api/v1 anthropic/claude-sonnet-4.5 sk-or-... --chat
-```
+    curl -O https://raw.githubusercontent.com/frank-lynam/hobkin/main/hobkin.py
+    python3 hobkin.py https://openrouter.ai/api/v1 anthropic/claude-sonnet-4.5 sk-or-... --chat
 
 **As a background service:** leave out `--chat`, and name it if you like. It
 runs as a systemd user service where there is one (in the background where
 there isn't), and keeps running after you log out. Talk to it whenever:
 
-```sh
-python3 hobkin.py https://openrouter.ai/api/v1 anthropic/claude-sonnet-4.5 sk-or-... --id helper
-python3 hobkin.py chat helper
-```
+    python3 hobkin.py https://openrouter.ai/api/v1 anthropic/claude-sonnet-4.5 sk-or-... --id helper
+    python3 hobkin.py chat helper
 
 **As a hearthboard worker:** add the board's URL and the agent's token. The
 board's Users page shows this line, ready to copy, when you add an agent:
 
-```sh
-python3 hobkin.py https://openrouter.ai/api/v1 anthropic/claude-sonnet-4.5 sk-or-... \
-  --hearthboard http://board.lan:43917 at_THE_AGENTS_TOKEN
-```
+    python3 hobkin.py https://openrouter.ai/api/v1 anthropic/claude-sonnet-4.5 sk-or-... \
+      --hearthboard http://board.lan:43917 at_THE_AGENTS_TOKEN
 
 A worker doesn't run the board's wait loop itself: while it's idle, hobkin
 waits on the board for it and wakes it with what the board says (`wake` in its
@@ -96,20 +90,16 @@ Without `URL MODEL KEY` it uses the model you've already set up.
 
 ## The long way
 
-```sh
-hobkin                 # a new agent: prints its name, e.g. bodkin
-hobkin bodkin          # resume that agent later (its context is kept)
-```
+    hobkin                 # a new agent: prints its name, e.g. bodkin
+    hobkin bodkin          # resume that agent later (its context is kept)
 
 The first run creates `~/.hobkins/_shared/config.json`. Set your model there (see
 **Models**) and make sure the API key is reachable.
 
 Then, from another terminal, chat with it:
 
-```sh
-hobkin chat bodkin
-hobkin chat            # no name: the only one running, else an idle one (it says which, and who else is up)
-```
+    hobkin chat bodkin
+    hobkin chat            # no name: the only one running, else an idle one (it says which, and who else is up)
 
 While it's busy, an empty input line shows a spinner with what it's doing
 (`bodkin is thinking (12s)`, `bodkin is running `pytest` (40s)`), so a slow
@@ -172,10 +162,8 @@ input, prints the reply and exits: `echo "status?" | hobkin chat bodkin`.
 
 Or with plain files:
 
-```sh
-echo "Clone https://example.com/repo and get its tests passing" > ~/.hobkins/bodkin/in
-tail -F ~/.hobkins/bodkin/out
-```
+    echo "Clone https://example.com/repo and get its tests passing" > ~/.hobkins/bodkin/in
+    tail -F ~/.hobkins/bodkin/out
 
 Run it in the background however you like: `nohup hobkin bodkin &`,
 tmux, or a systemd user service.
@@ -228,10 +216,8 @@ Skills use the same format as Claude Code and other agents: a folder holding a
 or reference files. Install one by copying its folder into
 **`~/.hobkins/_shared/skills/`**, and every agent can use it.
 
-```
-~/.hobkins/_shared/skills/release/SKILL.md
-~/.hobkins/_shared/skills/release/build.sh
-```
+    ~/.hobkins/_shared/skills/release/SKILL.md
+    ~/.hobkins/_shared/skills/release/build.sh
 
 The prompt lists only each skill's name and description. When a task calls for
 one, the agent opens it with the `skill` tool. That gives it the instructions,
@@ -307,18 +293,16 @@ hearthside, and `/help NAME` gives one in full):
 
 `config.json` names the model to use and describes each one:
 
-```json
-{
-  "model": "claude",
-  "models": {
-    "claude":     {"api": "anthropic", "base_url": "https://api.anthropic.com",
-                   "model": "claude-sonnet-5-5", "key_env": "ANTHROPIC_API_KEY", "key_file": "~/.anthropic.key"},
-    "openrouter": {"api": "openai", "base_url": "https://openrouter.ai/api/v1",
-                   "model": "anthropic/claude-sonnet-5.5", "key_file": "~/openrouter.key"},
-    "local":      {"api": "openai", "base_url": "http://127.0.0.1:8080/v1", "model": "local-model"}
-  }
-}
-```
+    {
+      "model": "claude",
+      "models": {
+        "claude":     {"api": "anthropic", "base_url": "https://api.anthropic.com",
+                       "model": "claude-sonnet-5-5", "key_env": "ANTHROPIC_API_KEY", "key_file": "~/.anthropic.key"},
+        "openrouter": {"api": "openai", "base_url": "https://openrouter.ai/api/v1",
+                       "model": "anthropic/claude-sonnet-5.5", "key_file": "~/openrouter.key"},
+        "local":      {"api": "openai", "base_url": "http://127.0.0.1:8080/v1", "model": "local-model"}
+      }
+    }
 
 `model` picks one of `models`. The models are exactly the ones in your config
 files (the three above are only the starter file), so a model you delete is
@@ -577,12 +561,10 @@ default; the agent can ask for any longer timeout on a command),
 Normal sites need no setup. For an internal wiki behind a client certificate
 (PEM files), set it in config:
 
-```json
-"web": {
-  "client_cert": {"cert": "~/certs/me.pem", "key": "~/certs/me.key",
-                  "ca": "~/certs/corp-ca.pem", "password_file": "~/certs/key-password"}
-}
-```
+    "web": {
+      "client_cert": {"cert": "~/certs/me.pem", "key": "~/certs/me.key",
+                      "ca": "~/certs/corp-ca.pem", "password_file": "~/certs/key-password"}
+    }
 
 - **One certificate for everything:** it's offered to any site that asks for
   one, including SSO servers along a redirect chain. Most public sites never ask.
@@ -641,10 +623,8 @@ Use a separate account or container when that matters.
 
 ## Working on another machine
 
-```sh
-hobkin --host admin@web-1 --id web1                # a new agent working on web-1
-hobkin --chore pulse --host admin@web-1            # ...with a chore: any chore works this way
-```
+    hobkin --host admin@web-1 --id web1                # a new agent working on web-1
+    hobkin --chore pulse --host admin@web-1            # ...with a chore: any chore works this way
 
 With `"host": "user@host"` (or an alias from `~/.ssh/config`), the agent works
 there over ssh:
@@ -719,12 +699,10 @@ job logs, with a private temp folder instead of `/tmp`.
 
 For an incident, when you want the agent working it as one of the hands on deck:
 
-```sh
-hobkin breakglass ops-1 "api returning 500s since 14:10" --for 2h [--budget 50|none]
-hobkin breakglass ops-1 --off          # end it early
-hobkin breakglass ops-1 --for 1h       # nothing said: salvage
-hobkin breakglass ops-1 "site down" --chore mender   # with a chore as its playbook
-```
+    hobkin breakglass ops-1 "api returning 500s since 14:10" --for 2h [--budget 50|none]
+    hobkin breakglass ops-1 --off          # end it early
+    hobkin breakglass ops-1 --for 1h       # nothing said: salvage
+    hobkin breakglass ops-1 "site down" --chore mender   # with a chore as its playbook
 
 **A playbook:** `--chore NAME` (with `--set`/`--secret` as for any chore) gives
 the agent that chore and names it in the incident's instructions as what to
@@ -752,10 +730,8 @@ a salvage; giving a reason makes it an ordinary incident.
 Two agents on the same machine can undo each other's work: the fixer restarts
 Postgres in the middle of the salvager's dump. Put them on one incident:
 
-```sh
-hobkin breakglass ops-1 "api returning 500s" --for 2h
-hobkin breakglass ops-2 --for 2h --with ops-1      # ops-2 salvages, on ops-1's incident
-```
+    hobkin breakglass ops-1 "api returning 500s" --for 2h
+    hobkin breakglass ops-2 --for 2h --with ops-1      # ops-2 salvages, on ops-1's incident
 
 `--with ID,ID` joins the incident those agents are on, or starts one with them.
 An agent with `--with` that isn't in break-glass mode yet is declared with the
@@ -775,11 +751,9 @@ same reason (or as a salvage), and one that already is joins as it is. Then:
 
 ### The watch screen
 
-```sh
-hobkin watch ops-1          # everyone on ops-1's incident, in one terminal
-hobkin watch                # everyone in break-glass mode (else every agent)
-hobkin watch --once         # print it once (also what you get when piped)
-```
+    hobkin watch ops-1          # everyone on ops-1's incident, in one terminal
+    hobkin watch                # everyone in break-glass mode (else every agent)
+    hobkin watch --once         # print it once (also what you get when piped)
 
 One terminal, redrawn every second, built from the files hobkin already writes
 (config, state, timelines, out logs):
@@ -808,11 +782,9 @@ A salvaging agent stashes itself into a file: `hobkin stash ops-1 DIR --keep-run
 holds hobkin.py itself, so it starts on any machine; its `RESTORE.md` lists what was left out and
 says how:
 
-```sh
-tar xzf 20261120-153527-oldbox.tar.gz hobkin.py
-python3 hobkin.py stash pop 20261120-153527-oldbox.tar.gz --no-start
-python3 hobkin.py URL MODEL [KEY] --id ops-1 --chat
-```
+    tar xzf 20261120-153527-oldbox.tar.gz hobkin.py
+    python3 hobkin.py stash pop 20261120-153527-oldbox.tar.gz --no-start
+    python3 hobkin.py URL MODEL [KEY] --id ops-1 --chat
 
 The copy starts out of break-glass mode. Its first message tells it it moved, and to answer
 questions from what it saved.
@@ -893,13 +865,11 @@ Machines come and go (ephemeral work boxes, autoscaling): stash a hobkin in a st
 the next machine, and it carries on where it was: its conversation, memory, goal, reminders,
 workspace, and the field lore.
 
-```sh
-hobkin stash bodkin s3://team-bucket/hobkins      # pack it up, upload it, stop it here (it's moving)
-hobkin stash pop bodkin s3://team-bucket/hobkins  # on the new machine: download, unpack, start; the chat carries on
-hobkin stash list s3://team-bucket/hobkins        # what's stashed, and where each one runs
-hobkin stash --all s3://team-bucket/hobkins       # every agent on this machine
-hobkin stash pop 20261120-153527-oldbox.tar.gz    # or from a stash file itself (it holds hobkin.py and RESTORE.md)
-```
+    hobkin stash bodkin s3://team-bucket/hobkins      # pack it up, upload it, stop it here (it's moving)
+    hobkin stash pop bodkin s3://team-bucket/hobkins  # on the new machine: download, unpack, start; the chat carries on
+    hobkin stash list s3://team-bucket/hobkins        # what's stashed, and where each one runs
+    hobkin stash --all s3://team-bucket/hobkins       # every agent on this machine
+    hobkin stash pop 20261120-153527-oldbox.tar.gz    # or from a stash file itself (it holds hobkin.py and RESTORE.md)
 
 - **The store** is `s3://bucket/prefix` (through the AWS CLI, `aws`) or a folder (a mounted share).
   One folder per agent: its last 10 stashes (`pop --from STAMP` rolls back) and `claim.json`, which
@@ -962,9 +932,7 @@ then its own text.
 
 ## Removing everything
 
-```sh
-hobkin purge           # asks you to type "purge" first; --yes skips that
-```
+    hobkin purge           # asks you to type "purge" first; --yes skips that
 
 It stops every agent, removes their services and hobkin's service template, and
 deletes `~/.hobkins` (or `$HOBKIN_HOME`): every agent's memory, conversations,
@@ -978,10 +946,8 @@ Reminders and idle prompts only fire while the agent's process runs. An idle
 hobkin costs nothing (it sleeps; no API calls), so keep agents up as systemd user
 services:
 
-```sh
-hobkin service add tickets-1      # start it now, and at every boot
-hobkin service remove tickets-1   # stop it and take it off boot
-```
+    hobkin service add tickets-1      # start it now, and at every boot
+    hobkin service remove tickets-1   # stop it and take it off boot
 
 `add` does all of this:
 - It writes one template unit, `~/.config/systemd/user/hobkin@.service`, shared
@@ -1047,11 +1013,9 @@ tidy, watch a system's health, and so on. The collection lives in
 [hobkin-chores](https://github.com/frank-lynam/hobkin-chores); point hobkin at
 it and give a new or existing agent one:
 
-```sh
-hobkin --chore sweep --set folder=~/Downloads --id tidier --safe
-hobkin URL MODEL KEY --chore pulse --chat              # a new agent on a new model
-hobkin --chore ark --set dest=s3://backups/web-1 --secret aws_secret_access_key=...   # a secret setting
-```
+    hobkin --chore sweep --set folder=~/Downloads --id tidier --safe
+    hobkin URL MODEL KEY --chore pulse --chat              # a new agent on a new model
+    hobkin --chore ark --set dest=s3://backups/web-1 --secret aws_secret_access_key=...   # a secret setting
 
 A chore is found by path, by name in `_shared/chores/` and the folders in
 `"chore_dirs"` (in config), in an installed **expert pack**, or built in (`hearthboard`).
@@ -1178,24 +1142,22 @@ has no live view: paste the board's line again with `--id ID` to set it up anew
 
 By hand, roughly:
 
-```sh
-hobkin                            # note the id, then /stop it (Ctrl-C)
-ID=bodkin URL=http://127.0.0.1:43917 TOKEN=the-token-for-this-agent
-printf 'HEARTHBOARD_URL=%s\nHEARTHBOARD_TOKEN=%s\n' "$URL" "$TOKEN" > ~/.hobkins/$ID/secrets.env
-chmod 600 ~/.hobkins/$ID/secrets.env
-curl -s -H "Authorization: Bearer $TOKEN" "$URL/api/skill" --create-dirs \
-  -o ~/.hobkins/$ID/skills/hearthboard/SKILL.md
-cat > ~/.hobkins/$ID/config.json <<EOF
-{"idle_prompt": null,
- "wake": {"url": "$URL/api/wait?timeout=50&chat=0", "headers": {"Authorization": "Bearer \${HEARTHBOARD_TOKEN}"},
-          "quiet": [{"reason": "timeout"}, {"reason": "chat"}]},
- "inbox": {"url": "$URL/api/chat/inbox?flat=1", "reply": "$URL/api/chat/{thread}/messages",
-           "read": "$URL/api/chat/{thread}/read", "headers": {"Authorization": "Bearer \${HEARTHBOARD_TOKEN}"},
-           "deliver": true, "wait": 50, "every": 3},
- "live": {"url": "$URL/api/live", "headers": {"Authorization": "Bearer \${HEARTHBOARD_TOKEN}"}}}
-EOF
-hobkin $ID
-```
+    hobkin                            # note the id, then /stop it (Ctrl-C)
+    ID=bodkin URL=http://127.0.0.1:43917 TOKEN=the-token-for-this-agent
+    printf 'HEARTHBOARD_URL=%s\nHEARTHBOARD_TOKEN=%s\n' "$URL" "$TOKEN" > ~/.hobkins/$ID/secrets.env
+    chmod 600 ~/.hobkins/$ID/secrets.env
+    curl -s -H "Authorization: Bearer $TOKEN" "$URL/api/skill" --create-dirs \
+      -o ~/.hobkins/$ID/skills/hearthboard/SKILL.md
+    cat > ~/.hobkins/$ID/config.json << EOF
+    {"idle_prompt": null,
+     "wake": {"url": "$URL/api/wait?timeout=50&chat=0", "headers": {"Authorization": "Bearer \${HEARTHBOARD_TOKEN}"},
+              "quiet": [{"reason": "timeout"}, {"reason": "chat"}]},
+     "inbox": {"url": "$URL/api/chat/inbox?flat=1", "reply": "$URL/api/chat/{thread}/messages",
+               "read": "$URL/api/chat/{thread}/read", "headers": {"Authorization": "Bearer \${HEARTHBOARD_TOKEN}"},
+               "deliver": true, "wait": 50, "every": 3},
+     "live": {"url": "$URL/api/live", "headers": {"Authorization": "Bearer \${HEARTHBOARD_TOKEN}"}}}
+    EOF
+    hobkin $ID
 
 (That replaces the agent's own config.json; merge by hand if it already has one.
 The token stays in `secrets.env`: hobkin fills `${HEARTHBOARD_TOKEN}` in the
@@ -1240,19 +1202,15 @@ what it does:
 Most scenarios also check that it didn't ask what to do and kept its workspace
 tidy.
 
-```sh
-python3 tests/eval_hobkin.py --model nvidia/nemotron-3.5-super-vl:free \
-    --key-file ~/openrouter.key --runs 3            # --only queue,hello for some
-```
+    python3 tests/eval_hobkin.py --model nvidia/nemotron-3.5-super-vl:free \
+        --key-file ~/openrouter.key --runs 3            # --only queue,hello for some
 
 It prints a line per run and a score per check across runs (e.g. `queue 2/3
 reported in the team chat`). Run it before and after a change.
 
 ## Tests
 
-```sh
-python3 tests/test_hobkin.py
-```
+    python3 tests/test_hobkin.py
 
 These start real hobkin processes against `tests/fake_api.py`: a local
 stand-in for both APIs that rejects malformed conversations. So the tests cost
