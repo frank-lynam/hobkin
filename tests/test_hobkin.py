@@ -2,7 +2,7 @@
 
     python3 tests/test_hobkin.py
 """
-import json, os, re, select, urllib.request, subprocess, sys, time, shutil, signal, tempfile
+import json, os, types, re, select, urllib.request, subprocess, sys, time, shutil, signal, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOB = os.path.join(HERE, "..", "hobkin.py")
 BASE = tempfile.mkdtemp(prefix="hobkin-test-")
@@ -56,6 +56,14 @@ try:
     hk = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(hk)
     _listing = {"data": [{"id": "Qwen-27B.gguf", "meta": {"n_ctx": 203264, "n_ctx_train": 262144}}]}
     hk.http_json = lambda method, url, *a, **k: _listing if url.endswith("/models") else {}
+    # A board message that came in just before the agent began waiting wakes it (it slept out the wait: up to an hour)
+    _r, _w = os.pipe(); os.set_blocking(_r, False)
+    _stub = types.SimpleNamespace(pending=[], paused=False, compact_requested=False, restart_requested=False,
+                                  limits_requested=False, models_requested=False, model_wanted=None, greet_wanted=False,
+                                  working=False, board_q=[{"id": 5}], fifo_r=_r, fifo_buf=b"", stop=False,
+                                  _drain_queue=lambda: None, _take=lambda t: None)
+    _t0 = time.time(); hk.Agent.poll_input(_stub, 5)
+    check("[board] a chat message queued before the agent starts waiting wakes it at once", time.time() - _t0 < 1, time.time() - _t0)
     col = hk.help_text(hk.__doc__, True)
     check("--help: coloured as argparse colours its help (usage, headings, options, commands), the words unchanged; plain when not on a terminal",
           re.sub(r"\x1b\[[0-9;]*m", "", col) == hk.__doc__ and "\x1b[1;34musage: " in col and "\x1b[1;36m--chat\x1b[0m" in col
@@ -1306,7 +1314,7 @@ try:
               open(h + "/hb/config.json", "w"))
     open(h + "/hb/secrets.env", "w").write("BOARD_TOKEN=tok-live-123456\n")
     p, aid, d = start(h, "hb")
-    wait_for(d, "echo: is the build done?", 45)        # (late, now and then, on a busy machine: 20 s wasn't always enough)
+    wait_for(d, "echo: is the build done?", 20)
     seen2 = lambda: json.loads(urllib.request.urlopen(B2 + "/seen").read())
     for _ in range(50):
         if seen2()["posted"]: break

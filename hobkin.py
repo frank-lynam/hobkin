@@ -81,7 +81,7 @@ message. Or run the file directly: python3 hobkin.py ... More: https://github.co
 
 from __future__ import annotations
 
-__version__ = "0.7.8"
+__version__ = "0.7.9"
 
 import email.utils
 import base64
@@ -3385,6 +3385,8 @@ class Agent:
                   self.models_requested, self.model_wanted, self.greet_wanted, self.working,   # working: /drive got it going
                   len(self.board_q))
         self._drain_queue()
+        if self.board_q and not self.paused:
+            return          # board messages that came in before this wait began: nothing would change to wake it
         while True:
             left = max(0.0, deadline - time.time())
             # A message is whatever arrives in one burst (0.3 s of quiet ends it); the
