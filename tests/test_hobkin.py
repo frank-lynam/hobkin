@@ -1057,6 +1057,15 @@ try:
     run("chat", "s1", input='call: field_lore {"action": "alias", "alias": "Linium F", "name": "flynam"}\n')
     check("[lore] field_lore alias joins a name to someone's (their canonical name)", lore.names_of("linium f")
           == ["frank", "flynam", "linium f"], lore.names_of("linium f"))
+    # One fact, one home: a fact another topic holds isn't filed again; the batch's other entries still are
+    lore.remember("repo/widget/why", "Widget keeps every order forever because the auditors ask for seven years of them.")
+    r = run("chat", "s1", input='call: field_lore {"action": "remember", "entries": [{"topic": "repo/widget/gotchas", "text": '
+                                '"Note: widget keeps every order forever, because the auditors ask for seven years of them."}, '
+                                '{"topic": "env/printer", "text": "The printer is on the second floor."}]}\n')
+    res = [b for m in ctx(hs + "/s1") if m["role"] == "user" for b in m["content"] if b.get("type") == "tool_result"][-1]
+    check("[lore] one fact, one home: a fact another topic already holds is refused, naming it; the rest are filed",
+          "not filed: repo/widget/gotchas" in json.dumps(res) and "repo/widget/why" in json.dumps(res)
+          and lore.get("repo/widget/gotchas") is None and lore.get("env/printer"), res)
     # It knows its own files; the blooper reel is in the prompt once; an instruction change shows in the chat
     open(hs + "/s1/BLOOPERS.md", "w").write("- tripped on the rug (marker-7731)\n")
     open(hs + "/s1/AGENTS.md", "w").write("Always say hi first.\n")
@@ -1106,6 +1115,16 @@ try:
     check("[lore] at compaction a librarian brownie gets the note, and reports to the log, not the agent",
           "librarian (brownie #" in out and not any("a brownie you sent reports back" in json.dumps(m) for m in ctx(hs + "/s1")),
           out[-800:])
+    # The lore's own tidy: once it has 10 topics, an idle hobkin has a librarian brownie tidy it (the first time at once)
+    for i in range(10):
+        lore.remember(f"tools/thing{i}", f"Thing {i} is used for job number {i} by the night shift.", overlap_ok=True)
+    run("chat", "s1", input="anything new?\n")
+    for _ in range(150):
+        if "lore (brownie #" in open(hs + "/s1/out").read(): break
+        time.sleep(0.2)
+    check("[lore] the field lore gets a regular tidy by a librarian brownie, stamped so one hobkin a machine does it",
+          "lore (brownie #" in open(hs + "/s1/out").read() and os.path.exists(hs + "/_shared/lore-tidied"),
+          open(hs + "/s1/out").read()[-600:])
     # Stash: to a folder store and back, onto another "machine" (another home)
     store = os.path.join(BASE, "stash-store")
     r = run("stash", "s1", store, "--keep-running")
@@ -1287,7 +1306,7 @@ try:
               open(h + "/hb/config.json", "w"))
     open(h + "/hb/secrets.env", "w").write("BOARD_TOKEN=tok-live-123456\n")
     p, aid, d = start(h, "hb")
-    wait_for(d, "echo: is the build done?", 20)
+    wait_for(d, "echo: is the build done?", 45)        # (late, now and then, on a busy machine: 20 s wasn't always enough)
     seen2 = lambda: json.loads(urllib.request.urlopen(B2 + "/seen").read())
     for _ in range(50):
         if seen2()["posted"]: break

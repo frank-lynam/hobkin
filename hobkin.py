@@ -81,7 +81,7 @@ message. Or run the file directly: python3 hobkin.py ... More: https://github.co
 
 from __future__ import annotations
 
-__version__ = "0.7.7"
+__version__ = "0.7.8"
 
 import email.utils
 import base64
@@ -278,6 +278,7 @@ DEFAULT_CONFIG = {
     "field_lore": True,
     # How often a brownie tidies the workspace, when the agent is idle (null: never)
     "tidy_every": "24h",
+    "lore_tidy_every": "7d",   # the field lore's tidy (duplicates merged, copies of the code taken out), by one hobkin a machine
     # Auto-stash, for machines that come and go: {"store": "s3://bucket/prefix" or a folder, "every": "15m"}. The
     # agent is stashed this often and when it stops cleanly, so `hobkin stash pop` on another machine carries on
     "stash": None,
@@ -295,7 +296,7 @@ CONFIG_TYPES = {"model": (str, type(None)), "models": dict, "operator": (str, ty
                 "output_limit": int, "compact_at": (int, float), "compact_early": (int, float),
                 "context_budget": (int, str, type(None)), "memory_bytes": int, "bloopers_bytes": int,
                 "memory_bytes_with_lore": int, "bloopers_bytes_with_lore": int,
-                "field_lore": bool, "tidy_every": (str, type(None)), "stash": (dict, type(None)),
+                "field_lore": bool, "tidy_every": (str, type(None)), "lore_tidy_every": (str, type(None)), "stash": (dict, type(None)),
                 "skill_dirs": list,
                 "heartbeat_seconds": (int, float), "announce_first": dict, "announce_delay": (int, float),
                 "daily_budget_usd": (int, float, type(None)), "web": dict, "drive_max_pushes": int,
@@ -724,9 +725,14 @@ FIELD_LORE_TOOL = {
     "name": "field_lore",
     "description": ("The field lore: what the hobkins here know about their people, code bases, build systems and "
                     "environments, across conversations and agents. Search it before digging for how things are done "
-                    "here. File what will still be true and useful in a month, to another hobkin (general understanding: "
-                    "no paths, line numbers, today's bug or secrets); a topic written again is updated. People go under "
-                    "people/<login>/; alias joins their other names. A fact or two: file them yourself, in ONE call "
+                    "here. File what the code can't tell you and will still be true in a month: intent, not "
+                    "implementation. Yes: why things are the way they are, decisions and their reasons, people's "
+                    "preferences, conventions nothing enforces, environment gotchas, where to look for what. No: how the "
+                    "code behaves or what it does now (read the code: it's always current, and a copy goes stale with the "
+                    "next commit), paths, line numbers, today's bug, secrets. One fact, one home: a write that repeats "
+                    "another topic is refused, naming it; update that topic, or point to it. Where the lore and the code "
+                    "disagree, the code wins: fix or forget the entry in one call. A topic written again is updated. People "
+                    "go under people/<login>/; alias joins their other names. A fact or two: file them yourself, in ONE call "
                     "(entries for several). Anything bigger (filing what a piece of work taught you, reorganising, "
                     "folding or correcting several topics, a survey of what's there) is librarian's work: hand it to a "
                     "brownie (\"you're the librarian of the field lore: ...\", what to file or fix and why) and carry "
@@ -1202,15 +1208,18 @@ LIBRARIAN = ("You're the librarian of the field lore (the field_lore tool): what
              "its compaction note, the highlights of the conversation, and what the lore already says on related topics. "
              "Work in as few steps as you can: aim for ONE field_lore call (action remember, all your entries), plus any "
              "forget or alias calls, then your report. Don't explore files or run commands.\n"
-             "1. Pick out what's durable: would it still be true and useful in a month, to a different hobkin, on a "
-             "different task? People's preferences and ways of working (people/<login>/...); how a code base is laid out, "
-             "built and why (repo/<name>/architecture, /build, /conventions, /gotchas); environments, hosts, services and "
-             "tools (env/<name>, tools/<name>); how the team works (team/...).\n"
-             "2. Leave out file paths and line numbers, function bodies, today's task or bug, anything only true until the "
-             "next commit, anything the lore already says, and anything secret (keys, tokens, passwords: never).\n"
-             "3. Check it against the lore: fold it into an existing topic rather than starting a near-duplicate (write the "
-             "whole topic, keeping what's still true), correct what turned out wrong, and forget a topic only if it's "
-             "clearly false (say why).\n"
+             "1. Pick out what's durable and what the code can't say: would it still be true and useful in a month, to a "
+             "different hobkin, on a different task? Intent, not implementation: people's preferences and ways of working "
+             "(people/<login>/...); why a code base is the way it is, how it's built and run, its conventions and gotchas, "
+             "where to look for what (repo/<name>/architecture, /build, /conventions, /gotchas); environments, hosts, "
+             "services and tools (env/<name>, tools/<name>); how the team works (team/...).\n"
+             "2. Leave out how the code behaves or what it does now (anyone can read the code, and a copy goes stale with "
+             "the next commit), file paths and line numbers, function bodies, today's task or bug, anything the lore "
+             "already says, and anything secret (keys, tokens, passwords: never).\n"
+             "3. Check it against the lore: one fact, one home. Fold it into the topic that already holds it (write the "
+             "whole topic, keeping what's still true) rather than saying it again elsewhere: a write that repeats another "
+             "topic is refused, naming it. Correct what turned out wrong, and forget a topic only if it's clearly false or "
+             "only restates the code (say why).\n"
              "4. People are filed under their login name; when the conversation shows two names are the same person (a "
              "board name and a login), alias them.\n"
              "5. Its memory (below) should hold only its own: who it works for, what it's promised, its open threads, "
@@ -1230,8 +1239,9 @@ SURVEY = ("Survey the code base at {path} for the field lore (the field_lore too
           ".gitlab-ci.yml, Jenkinsfile, ...), contributor docs, and the top two levels of its layout. File what a "
           "newcomer would need, as general understanding, not listings or line numbers: repo/<name>/architecture (the "
           "parts and what each is for), repo/<name>/build (build, test, run, deploy; what's slow), "
-          "repo/<name>/conventions, repo/<name>/gotchas. Update rather than duplicate, in one field_lore remember call "
-          "with all the entries. REPORT: the topics you filed, one line each.")
+          "repo/<name>/conventions, repo/<name>/gotchas. Intent, not implementation: why it's built this way and where to "
+          "look, never what the code does (anyone can read it, and a copy goes stale). Update rather than duplicate, in "
+          "one field_lore remember call with all the entries. REPORT: the topics you filed, one line each.")
 TIDY = ("Tidy {parent}'s workspace, {work}, so it stays small and easy to find things in (it's carried along when the "
         "hobkin moves machines). Look first (du -sh, ls -la, find with sizes and ages), then remove only what's clearly "
         "junk: build outputs and caches (__pycache__, node_modules, .pytest_cache, dist/, build/, target/, *.pyc), "
@@ -1240,6 +1250,19 @@ TIDY = ("Tidy {parent}'s workspace, {work}, so it stays small and easy to find t
         "anything changed in the last two days, anything with uncommitted git changes, or anything you're unsure of "
         "(list those in your report instead). A few steps at most. REPORT: what you removed and the space it freed, and "
         "what looked like junk that you left.")
+LORE_TIDY = ("You're the librarian of the field lore (the field_lore tool), on its regular tidy. Keep what the code can't "
+             "say: intent, decisions and why, people's preferences, conventions nothing enforces, environment gotchas, "
+             "where to look for what. Take out the rest. In a few steps, batching your calls:\n"
+             "1. field_lore topics, to see it all; read only the topics you need to.\n"
+             "2. The same fact in several topics: it keeps one home, the topic it belongs in. Take it out of the others "
+             "first (write each whole without it, or forget one left with nothing else), then write the home topic whole "
+             "(a write that repeats another topic is refused, so the order matters).\n"
+             "3. Entries that only restate how the code behaves or what it does now: forget them, why \"restates the "
+             "code\" (anyone can read the code, and a copy goes stale). Any intent or reason in them goes into the right "
+             "topic first.\n"
+             "4. Anything clearly wrong, or about something that's gone: forget it, saying why.\n"
+             "Don't explore files or run commands. When unsure, keep it. REPORT: one line per topic merged, rewritten or "
+             "forgotten, then how many topics there were before and after.")
 REMOTE_CWD = "__HOBKIN_CWD__"
 BROWNIE_BRIEF = ("[from hobkin: you're a brownie (a helper agent, like the household spirit that does the chores unseen). {parent} handed you one well-scoped job and works on while you do it; you have a fresh "
                 "context, and you work fully on your own. Nobody will answer questions, so don't ask any: decide, and say what you assumed. Their "
@@ -4616,10 +4639,15 @@ class Agent:
                                                  if inp.get("topic") else [])
                 if not entries:
                     return "remember what? give topic and text, or entries", True
-                done = [f"{lv.remember(str(e.get('topic')), str(e.get('text') or ''), by, source, why)}: {e.get('topic')}"
-                        for e in entries]
+                done, refused = [], 0
+                for e in entries:                       # each on its own: one refused (said elsewhere) stops no other
+                    try:
+                        done.append(f"{lv.remember(str(e.get('topic')), str(e.get('text') or ''), by, source, why)}: {e.get('topic')}")
+                    except Exception as err:
+                        done.append(f"not filed: {e.get('topic')}: {err}")
+                        refused += 1
                 self.log("tidy", "field lore: " + "; ".join(done))
-                return "\n".join(done), False
+                return "\n".join(done), refused == len(entries)
             if act == "forget":
                 ok = lv.forget(str(inp.get("topic") or ""), by, why)
                 if ok:
@@ -4722,6 +4750,28 @@ class Agent:
             return
         self.state["tidied_at"] = time.time()
         self.housekeeping("tidy", TIDY.format(parent=self.id, work=self.wdir()), write=[self.wdir()])
+
+    def maybe_lore_tidy(self) -> None:
+        """When idle, every lore_tidy_every: a librarian brownie tidies the field lore (merges what's said twice, takes
+        out copies of the code). The lore is shared, so one hobkin a machine does it: a stamp in _shared says when it
+        was last done. The first time comes at once (a lore that grew without it gets its clean-up), once it has 10
+        topics."""
+        every = self.cfg.get("lore_tidy_every")
+        if not every or not getattr(self, "lore", None) or self.brownie_of or getattr(self, "glass", None):
+            return
+        stamp = os.path.join(SHARED, "lore-tidied")
+        last = os.path.getmtime(stamp) if os.path.exists(stamp) else 0
+        if time.time() - last < parse_duration(str(every)):
+            return
+        try:
+            if len(self.lore.topics()) < 10:
+                return
+            with open(stamp, "w") as f:              # taken before the brownie starts: no second hobkin starts one too
+                f.write(f"{self.id} {time.strftime('%Y-%m-%d %H:%M')}\n")
+        except Exception as e:                        # a lore or folder it can't use: no tidy, nothing broken
+            self.log("tidy", f"field lore tidy: skipped ({e})")
+            return
+        self.housekeeping("lore", LORE_TIDY)
 
     # --- auto-stash: stashed every so often (and on a clean stop), so another machine can carry on
     def autostash(self, wait: bool = False) -> None:
@@ -6087,6 +6137,7 @@ class Agent:
                     continue
                 self.save_state("idle")
                 self.maybe_tidy()
+                self.maybe_lore_tidy()
                 self.maybe_autostash()
                 if self.glass:                           # an incident: no waiting quietly
                     every = 120.0

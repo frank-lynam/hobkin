@@ -888,6 +888,10 @@ workspace, and the field lore.
 - **The workspace stays tidy:** every `tidy_every` (24h), when the agent is idle, a brownie clears what's
   clearly junk from its workspace (build outputs, caches, stale downloads and logs), never its spells,
   tools, and anything recent or uncommitted; its report goes to the log.
+- **So does the field lore:** every `lore_tidy_every` (7d; the first time as soon as the lore has 10 topics), one
+  idle hobkin on the machine has a librarian brownie merge facts filed twice, take out entries that only copy what
+  the code does, and forget what's gone or wrong (its report is in the log, under housekeeping). Writing a fact
+  another topic already holds is refused anyway (lorewell 0.5.1), so it's filed once and changed once.
 
 ## A hobkin knows its own setup
 
