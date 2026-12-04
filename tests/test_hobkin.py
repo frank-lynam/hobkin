@@ -56,6 +56,11 @@ try:
     hk = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(hk)
     _listing = {"data": [{"id": "Qwen-27B.gguf", "meta": {"n_ctx": 203264, "n_ctx_train": 262144}}]}
     hk.http_json = lambda method, url, *a, **k: _listing if url.endswith("/models") else {}
+    col = hk.help_text(hk.__doc__, True)
+    check("--help: coloured as argparse colours its help (usage, headings, options, commands), the words unchanged; plain when not on a terminal",
+          re.sub(r"\x1b\[[0-9;]*m", "", col) == hk.__doc__ and "\x1b[1;34musage: " in col and "\x1b[1;36m--chat\x1b[0m" in col
+          and "\x1b[1;34magents:" in col and hk.help_text(hk.__doc__, False) == hk.__doc__
+          and subprocess.run([sys.executable, HOB, "--help"], capture_output=True, text=True).stdout.count("\x1b") == 0)
     check("llama-server n_ctx, any name, one model",
           hk.endpoint_model("http://x/v1", "qwen", None, None).query_limits()[0] == 203264)
     _listing["data"].append({"id": "other", "context_length": 9})

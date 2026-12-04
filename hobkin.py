@@ -19,7 +19,7 @@ setup options:
   --id ID                   the agent's id (default: its board user, else made up)
   --safe                    safe mode: it reads, but its commands write only in its workspace
   --api anthropic|openai    the API's style (default: guessed from the URL)
-  --brownie MODEL[@SERVICE] what its brownies (its librarian among them) run on
+  --brownie MODEL[@SERVICE]  what its brownies (its librarian among them) run on
   --project SLUG            with --hearthboard: only this one of its board projects (repeatable)
   --secret NAME=VALUE       with --chore: a secret setting (kept in secrets.env)
   --host user@host          it works on that machine, over ssh (commands and files act there)
@@ -81,7 +81,7 @@ message. Or run the file directly: python3 hobkin.py ... More: https://github.co
 
 from __future__ import annotations
 
-__version__ = "0.7.6"
+__version__ = "0.7.7"
 
 import email.utils
 import base64
@@ -7815,12 +7815,61 @@ def cmd_breakglass(argv):
             print(f"{t}: already on incident {incident}")
 
 
+# --- help: the usage text, coloured on a terminal the way Python's own argparse colours its help (3.14 on), so
+# hobkin's --help reads like its family's (hearthboard, lorewell, eaveswatch, atone: argparse, coloured for free)
+def help_colour() -> bool:
+    if os.environ.get("NO_COLOR") or os.environ.get("PYTHON_COLORS") == "0" or os.environ.get("TERM") == "dumb":
+        return False
+    return bool(os.environ.get("FORCE_COLOR") or os.environ.get("PYTHON_COLORS") == "1" or sys.stdout.isatty())
+
+
+def help_text(doc: str, colour: bool) -> str:
+    """argparse's palette: headings and "usage:" bold blue, the program magenta, -x bold green, --long bold cyan,
+    METAVARS bold yellow, commands bold green; descriptions as they are."""
+    if not colour:
+        return doc
+    B, M, G, C, Y, OFF = "\x1b[1;34m", "\x1b[35m", "\x1b[1;32m", "\x1b[1;36m", "\x1b[1;33m", "\x1b[0m"
+
+    def term(t: str) -> str:                    # the left column: a command line or an option and its arguments
+        def word(m):
+            w = m.group(0)
+            if w.startswith("--"):
+                return C + w + OFF
+            if re.fullmatch(r"-[A-Za-z]", w):
+                return G + w + OFF
+            if re.fullmatch(r"[A-Z][A-Z0-9_]*(=[A-Z]+)?|\$|\d+h", w):
+                return Y + w + OFF
+            if w == "hobkin":
+                return M + w + OFF
+            if re.fullmatch(r"[a-z][a-z-]*", w):
+                return G + w + OFF
+            return w
+        return re.sub(r'"[^"]*"|--?[\w-]+|[\w$=@|.:/-]+', lambda m: m.group(0) if m.group(0).startswith('"') else word(m), t)
+
+    out, aside = [], False                      # aside: inside an indented "(...)" note, which is prose
+    for line in doc.splitlines():
+        if aside or line.startswith("  ("):
+            aside = ")" not in line
+            out.append(line)
+        elif line.startswith("usage: "):
+            out.append(B + "usage: " + OFF + M + line[7:] + OFF)
+        elif line and not line[0].isspace() and re.match(r"[a-z][\w ,()-]*:( |$)", line) and not line.startswith(("hobkin:", "http")):
+            head, _, rest = line.partition(":")
+            out.append(B + head + ":" + OFF + rest)
+        elif re.match(r"  [^\s(]", line):          # an entry: its term, then (after 2+ spaces) what it does
+            m = re.match(r"(  )(\S.*?)(\s{2,}.*|$)", line)
+            out.append(m.group(1) + term(m.group(2)) + m.group(3))
+        else:
+            out.append(line)
+    return "\n".join(out) + ("\n" if doc.endswith("\n") else "")
+
+
 # --- main
 def main(argv):
     if argv[:1] == ["__sandbox"]:          # safe mode's helper: restrict itself, then run the command
         return run_sandboxed(argv[1:])
     if argv[:1] in (["-h"], ["--help"], ["help"]):
-        print(__doc__)
+        print(help_text(__doc__, help_colour()))
         return
     if argv[:1] in (["-V"], ["--version"]):
         print(f"hobkin {__version__}")
