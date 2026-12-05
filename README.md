@@ -359,25 +359,30 @@ are; if it's left out and there's only one model, that one is used.
   `"rate_limit"` on its model's entry: `{"match": "a regex on the error text",
   "status": [400, 503], "wait": "5m"}` (any of them; `wait` for when it never says
   how long).
-- **It switches rather than waits.** Limited for longer than
-  `rate_limit_switch_after` (60 seconds; `null` always waits), it switches to the
-  first of `model` and `fallback_models` that isn't limited itself, and says so in
-  the log and through `alert_command`. When home's limit lifts, it goes back. With
-  nowhere to go, it waits, as below.
-- **It learns the limits.** Every request is counted (with its input tokens) in
-  `_shared/`, by every hobkin on the same API, model and key, for 5 hours. Each
-  limit hit is remembered with when it ended and how much had been used in the
-  hour and 5 hours before. From that it knows how long this API's limits last (and
-  waits that long when the API won't say), and once two or three hits agree on a
-  budget (within 30%), it switches away just before reaching it again (at 95%).
-  `/limits` shows what it has learned.
+- **It switches rather than waits, and doesn't ping-pong.** Many limits are a
+  bucket of requests that refills continuously (say 300, one more a minute): the
+  way to work them is to drain one model, switch to the next and drain that, and by
+  then the first has refilled. Give a model its bucket, `"rate_limit": {"bucket": 300,
+  "refill_per_minute": 1}`, and when it runs out hobkin switches at once to whichever
+  of `model` and `fallback_models` has the most left, and stays there until that
+  runs out too. A model without a bucket switches when the wait would be longer than
+  `rate_limit_switch_after` (60 seconds; `null` always waits), to the one rested
+  longest. It says so in the log (with when the empty one will be full again) and
+  through `alert_command`. With nowhere to go, it waits, as below.
+- **It keeps count.** Every request is logged in `_shared/` (for a day), by every
+  hobkin on the same API, model and key, so a bucket's level is worked out from
+  when it last ran dry, its refill rate and every request since, whoever made it.
+  Each time a model runs out is remembered too, with how long the limit lasted.
+  `/limits` shows each model's bucket (`about 212 of 300 requests left`), any
+  limit in force, and how often it's run out.
 - **It waits exactly as long as the API says.** It reads `Retry-After` (seconds or
   a date), OpenRouter's `X-RateLimit-Reset`, Anthropic's
   `anthropic-ratelimit-*-reset`, and reset times inside the error body, then waits
   until then plus a second.
 - **If the API gives no reset time,** the error's own words ("try again in 5
-  minutes"), then the model's `rate_limit` wait, then how long its limits have lasted
-  before, else 15 seconds, then 30, 60…, up to 30 minutes.
+  minutes"), then a bucket's time to refill one request, then the model's
+  `rate_limit` wait, then how long its limits have lasted before, else 15 seconds,
+  then 30, 60…, up to 30 minutes.
 - **The cooldown is shared.** The first agent to hit a 429 records "blocked until
   …" in `_shared/`, and every other agent on the same API, model and key waits it
   out without trying, so a team causes one blocked call, not one each.
@@ -577,14 +582,32 @@ default; the agent can ask for any longer timeout on a command),
     both change. For a second approach, a risky experiment, or half of a job that
     splits. It costs as much context as the agent has, so the task needs only
     what's different for it.
-- **`show`** (when hobkin can see a tmux server, not in safe mode or on a host):
-  the agent's told its people work in tmux, and gets a tool to put things in front
-  of them. `{"name": "server", "command": "npm run dev"}` runs it in a pane of the
-  agent's own beside theirs, in the most recently used session (or
-  `"tmux_session"` from config), titled with its name; `"text"` shows a page of
-  text instead; showing again in the same pane stops what was there first;
-  `"close": true` closes it. `{"read": "main:1.0"}` reads any pane, theirs included,
-  when they point it at one. It doesn't type into a pane it didn't open.
+- **`pane`**: tmux panes, the way a hobkin works on machines you're logged into.
+  You ssh somewhere with your own credentials (or open a database shell, a VPN'd
+  box) in a pane, and lend it: `hobkin lend ID [NAME]` from inside the pane (or
+  `/lend TARGET [NAME]` in chat; `hobkin unlend ID NAME` or `/unlend NAME` takes it
+  back). The pane stays yours and stays open all day; the agent's told it has it,
+  and hobkin records everything that happens there (`pipe-pane`, into its
+  `panes/NAME.log`), your own commands included. Then:
+  - `run` types a one-line command into it and gives back just its output and exit
+    code: hobkin adds a marker that prints when the command ends, so it knows when
+    it's done even in a remote shell (bash, zsh or sh there). It waits up to
+    `timeout` (120 s), then says it's still running (`wait` for the rest, `send`
+    C-c to stop it); `background` sends a message when it's done instead.
+  - A command that stops at a password, passphrase or code prompt is handed back:
+    the agent asks you to type it in the pane, never for the secret itself.
+  - `send` types keys (text, or C-c, Enter, Up...) for prompts and programs that
+    aren't a shell; `read` shows the screen (any pane: a lent one, its own, or a
+    tmux target you point it at); `log` is the pane's record since it was lent.
+  - **A dropped connection stops it:** a pane lent while running ssh (or anything
+    but a shell) that's back at a local shell has lost its connection, and nothing
+    is typed there: it would run on this machine, as you. The agent asks you to
+    reconnect and lend it again.
+  - Announce-first applies there as in bash. Panes aren't offered in safe mode: a
+    lent pane is your session, outside any sandbox.
+  - `open` gives the agent a pane of its own beside yours (in your most recently
+    used session, or config's `"tmux_session"`) for something live: a dev server,
+    a log, a page of `text`; `close` closes it; `release` gives a lent one back.
 - **`pair`** pairs it with another hobkin here: the partner gets a digest of what
   it does (what it says, commands with their last line of output, edits with the
   text changed, files written) at the end of each turn and every 15 calls in a long
