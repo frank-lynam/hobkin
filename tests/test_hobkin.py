@@ -706,6 +706,17 @@ try:
     say(d, "/veto"); wait_for(d, "vetoed 1 announced command"); time.sleep(2.5)
     tool("bash", {"command": "echo launch-rockets twice", "announced": "chat"}, "vetoed this (test rockets)")
     check("[announce] /veto stops it", True)
+    json.dump({"announce_delay": 60}, open(d + "/config.json", "w"))    # a long wait: only /approve can cut it short
+    ups = open(d + "/out").read().count(" up: ")
+    say(d, "/restart")
+    for _ in range(100):
+        if open(d + "/out").read().count(" up: ") > ups: break
+        time.sleep(0.1)
+    tool("bash", {"command": "echo launch-rockets thrice", "announced": "chat"}, "Announced. It can run from")
+    say(d, "/approve"); wait_for(d, "approved 1 announced command")
+    tool("bash", {"command": "echo launch-rockets thrice", "announced": "chat"}, "launch-rockets thrice\\n\\n[exit code 0")
+    check("[announce] /approve lets it run now, without waiting out the delay; the agent's told to go ahead",
+          "approved, go ahead now" in open(d + "/context.jsonl").read())
     p.send_signal(signal.SIGTERM); p.wait(10)
 
     # daily budget: one last turn to say so, then paused

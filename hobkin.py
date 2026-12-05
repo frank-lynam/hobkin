@@ -81,7 +81,7 @@ message. Or run the file directly: python3 hobkin.py ... More: https://github.co
 
 from __future__ import annotations
 
-__version__ = "0.7.9"
+__version__ = "0.7.10"
 
 import email.utils
 import base64
@@ -842,6 +842,9 @@ COMMAND_HELP = {
     "/status": ("", "what it's doing, in its log", ""),
     "/reminders": ("", "its reminders, in its log", ""),
     "/veto": ("", "block every announced command waiting to run", "See \"Announce first\" in the README."),
+    "/approve": ("", "let every announced command waiting to run go now (/go too)",
+                 "The opposite of /veto: no waiting out the delay. The agent's told it can run them now."),
+    "/go": ("", "the same as /approve", ""),
     "/drive": ("[on|off]", "push a model that stops before it's done",
                "Each time the agent stops with its goal's steps unticked, it's pushed on, and its next reply must make "
                "a tool call. Off once every step is ticked, after drive_max_pushes pushes, or when it says it's "
@@ -3506,6 +3509,17 @@ class Agent:
             self.save_state()
             self.log("hobkin", f"vetoed {len(pending)} announced command(s): " +
                      ("; ".join(a["command"] for a in pending.values()) or "nothing was waiting"))
+        elif cmd in ("/approve", "/go"):
+            pending = self.state.get("announced") or {}
+            delay = float(self.cfg.get("announce_delay") or 0)
+            for a in pending.values():
+                a["at"] = min(float(a["at"]), time.time() - delay)        # its wait is over
+            self.save_state()
+            what = "; ".join(a["command"] for a in pending.values())
+            self.log("hobkin", f"approved {len(pending)} announced command(s): " + (what or "nothing was waiting"))
+            if pending:                                   # it may be waiting out the delay: tell it to go on now
+                self.pending.append(f"{cmd}: approved, go ahead now with what you announced ({what}): run it again "
+                                    "with `announced` set, no need to wait")
         elif cmd == "/reminders":
             data, _ = self.load_reminders()
             self.log("hobkin", "\n".join(self.reminder_lines(data["items"])) or "no reminders")
@@ -4035,7 +4049,8 @@ class Agent:
             pending[key] = {"at": time.time(), "where": announced, "label": label, "command": command[:200]}
             self.save_state()
             self.log("hobkin", f"announced ({label}, in {announced}); can run from "
-                     f"{time.strftime('%H:%M:%S', time.localtime(time.time() + delay))} unless {self.who} sends /veto")
+                     f"{time.strftime('%H:%M:%S', time.localtime(time.time() + delay))} unless {self.who} sends /veto "
+                     "(/approve: run it now)")
             return (f"Announced. It can run from {time.strftime('%H:%M:%S', time.localtime(time.time() + delay))}: until "
                     f"then, check where you posted for objections (a reminder works), then run exactly the same "
                     "command again with `announced` set."), True

@@ -607,6 +607,8 @@ Commands whose effects leave the machine are announced before they run:
   object in chat. After that, the same command runs.
 - **To stop it,** send `/veto`, which blocks everything waiting. Or just object
   where it posted: the agent is told to check before it runs the command.
+- **To let it go now,** send `/approve` (or `/go`): everything waiting may run at
+  once, and the agent's told to go ahead.
 
 Everything else, anything inside the box, needs no announcement.
 
