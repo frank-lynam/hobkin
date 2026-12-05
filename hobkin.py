@@ -2076,11 +2076,16 @@ def search_results(page, base):
 
 # ---- model api: HTTP, errors, rate-limit hints, and Model (the Anthropic and OpenAI styles)
 
+SEEN_HEADERS: list | None = None   # while a Model looks itself up, the responses' headers (for rate limits it can see)
+
+
 def http_json(method, url, headers, body=None, timeout=1200):   # a long reply from a big model can take 10+ minutes
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method,
                                  headers={"content-type": "application/json", "user-agent": USER_AGENT, **headers})
     with urllib.request.urlopen(req, timeout=timeout) as r:
+        if SEEN_HEADERS is not None:
+            SEEN_HEADERS.append(dict(r.headers))
         return json.loads(r.read().decode())
 
 
@@ -2185,6 +2190,19 @@ def wait_from_text(text: str) -> float | None:
     mult = 0.001 if unit.startswith("ms") or unit.startswith("milli") else 3600 if unit.startswith("h") else \
         60 if unit.startswith("m") else 1
     return float(m.group(1)) * mult
+
+
+# Rate limits as APIs report them on every response: requests and tokens left, the limit, when it resets
+LIVE_HEADERS = {
+    "requests": {"remaining": ("anthropic-ratelimit-requests-remaining", "x-ratelimit-remaining-requests", "x-ratelimit-remaining",
+                               "ratelimit-remaining"),
+                 "limit": ("anthropic-ratelimit-requests-limit", "x-ratelimit-limit-requests", "x-ratelimit-limit", "ratelimit-limit"),
+                 "reset": ("anthropic-ratelimit-requests-reset", "x-ratelimit-reset-requests", "x-ratelimit-reset", "ratelimit-reset")},
+    "tokens": {"remaining": ("anthropic-ratelimit-tokens-remaining", "anthropic-ratelimit-input-tokens-remaining",
+                             "x-ratelimit-remaining-tokens"),
+               "limit": ("anthropic-ratelimit-tokens-limit", "anthropic-ratelimit-input-tokens-limit", "x-ratelimit-limit-tokens"),
+               "reset": ("anthropic-ratelimit-tokens-reset", "anthropic-ratelimit-input-tokens-reset", "x-ratelimit-reset-tokens")}}
+LIVE_FRESH = 15 * 60     # the API's numbers count for this long; after that, the estimate (if any) takes over
 
 
 def update_json_locked(path: str, change, default):
@@ -2305,10 +2323,76 @@ class Model:
                 d["hits"][-1]["cleared"] = time.time()
         update_json_locked(self.rate_file() + ".limits.json", clear, {"hits": []})
 
+    def limit_bits(self) -> list[str]:
+        """Where its rate limits stand, in a few words each (for /limits, list and watch)."""
+        b, blocked, hits, lvl, cap, live = (self.bucket(), self.blocked_until(), self.limits_learned(), self.level(),
+                                            self.capacity(), self.live())
+        bits = []
+        if lvl is not None:
+            bits.append(f"about {int(lvl)}" + (f" of {int(cap)}" if cap else "") + " requests left"
+                        + (f" (the API said, {span_text(time.time() - live['at'])} ago)" if live and live.get("requests")
+                           else f" (refills {b[1] * 60:g}/min)" if b else ""))
+        if live and live.get("tokens"):
+            t = live["tokens"]
+            bits.append(f"{t['remaining']:,}" + (f" of {t['limit']:,}" if t.get("limit") else "") + " tokens left")
+        if blocked > time.time():
+            bits.append(f"limited until {time.strftime('%H:%M', time.localtime(blocked))}")
+        if hits:
+            bits.append(f"ran out {len(hits)} time{'' if len(hits) == 1 else 's'}")
+        return bits
+
     def typical_limit(self) -> float | None:
         """How long this API's limits have lasted (the median of the ones seen to end), or None."""
         spans = sorted(h["cleared"] - h["at"] for h in self.limits_learned() if h.get("cleared"))
         return spans[len(spans) // 2] if spans else None
+
+    def note_live(self, headers: dict) -> None:
+        """What the API says about its rate limits in a response's headers (or the model's own "rate_limit" "headers"
+        names: {"remaining": ..., "limit": ..., "reset": ...}, for requests), kept in _shared for every hobkin on this
+        key. Nothing's written when it says nothing."""
+        h, now_t = {str(k).lower(): v for k, v in (headers or {}).items()}, time.time()
+        names = {kind: dict(v) for kind, v in LIVE_HEADERS.items()}
+        own = (self.cfg.get("rate_limit") or {}).get("headers") or {}
+        for part in ("remaining", "limit", "reset"):
+            if own.get(part):
+                names["requests"][part] = (str(own[part]).lower(),) + names["requests"][part]
+        live = {"at": now_t}
+        for kind, parts in names.items():
+            got = {}
+            for part, keys in parts.items():
+                v = next((h[k] for k in keys if k in h), None)
+                if v is None:
+                    continue
+                if part == "reset":
+                    secs = reset_seconds(v, now_t)
+                    if secs is not None:
+                        got["reset_at"] = now_t + max(0.0, secs)
+                else:
+                    try:
+                        got[part] = int(float(v))
+                    except ValueError:
+                        pass
+            if "remaining" in got:
+                live[kind] = got
+        if len(live) > 1:
+            write_json(self.rate_file() + ".live.json", live)
+
+    def live(self) -> dict | None:
+        """The API's own latest numbers (note_live), if they're fresh: {"at", "requests": {...}, "tokens": {...}}."""
+        d = read_json(self.rate_file() + ".live.json", {})
+        return d if d.get("at") and time.time() - d["at"] < LIVE_FRESH else None
+
+    def peek(self) -> None:
+        """Look the model up (its API's model info), in case the response says where its rate limits stand."""
+        global SEEN_HEADERS
+        SEEN_HEADERS = []
+        try:
+            self.query_limits()
+        except Exception:                             # a lookup that fails tells us nothing; that's fine
+            pass
+        seen, SEEN_HEADERS = SEEN_HEADERS, None
+        for h in seen:
+            self.note_live(h)
 
     def bucket(self) -> tuple[float, float] | None:
         """(size, refill per second) when the model's "rate_limit" gives a bucket of requests, else None."""
@@ -2320,28 +2404,45 @@ class Model:
         return (size, per_min / 60) if size > 0 and per_min > 0 else None
 
     def level(self) -> float | None:
-        """About how many requests are left in the bucket (None without one): from the last time it ran dry (or full,
-        a day ago, if it never has), refilled continuously and less every request since, by any hobkin on this key."""
-        b = self.bucket()
+        """About how many requests are left, or None when nothing's known. The API's own count when it's fresh (less
+        the requests since, plus what a bucket's refilled), else the bucket worked out: from the last time it ran dry
+        (or full, a day ago, if it never has), refilled continuously, less every request since, by any hobkin on this
+        key."""
+        b, live, now_t = self.bucket(), self.live(), time.time()
+        usage = [float(ln.split()[0]) for ln in read(self.rate_file() + ".usage").splitlines() if len(ln.split()) == 2]
+        req = (live or {}).get("requests")
+        if req:
+            limit = req.get("limit") or (b[0] if b else None)
+            if req.get("reset_at") and req["reset_at"] <= now_t and limit:
+                return float(limit) - sum(1 for t in usage if t > req["reset_at"])
+            since = sum(1 for t in usage if t > live["at"] + 2)   # (the request it came with is logged just after)
+            lvl = req["remaining"] + (b[1] * (now_t - live["at"]) if b else 0) - since
+            return max(0.0, min(float(limit), lvl) if limit else lvl)
         if not b:
             return None
         size, per_s = b
-        hits, now_t = self.limits_learned(), time.time()
+        hits = self.limits_learned()
         if hits:
             t0, lvl = hits[-1].get("last", hits[-1]["at"]), 0.0
         else:
             t0, lvl = now_t - USAGE_KEEP, size
-        for ln in read(self.rate_file() + ".usage").splitlines():
-            parts = ln.split()
-            if len(parts) == 2 and float(parts[0]) > t0:
-                t = float(parts[0])
+        for t in usage:
+            if t > t0:
                 lvl, t0 = min(size, lvl + (t - t0) * per_s) - 1, t
         return max(0.0, min(size, lvl + (now_t - t0) * per_s))
 
+    def capacity(self) -> float | None:
+        """How many requests a full allowance holds: the bucket's size, else the API's own limit (None: unknown)."""
+        b, req = self.bucket(), ((self.live() or {}).get("requests") or {})
+        return b[0] if b else (float(req["limit"]) if req.get("limit") else None)
+
     def full_at(self) -> float | None:
-        """When the bucket will be full again, if nothing more is used (None without one)."""
+        """When it'll be full again, if nothing more is used: a bucket's refill, else the API's own reset time."""
         b, lvl = self.bucket(), self.level()
-        return None if not b else time.time() + (b[0] - lvl) / b[1]
+        if b and lvl is not None:
+            return time.time() + (b[0] - lvl) / b[1]
+        req = (self.live() or {}).get("requests") or {}
+        return req.get("reset_at")
 
     def rate_slot(self, rpm):
         """Claim a request slot under the per-minute cap: 0 if claimed, else seconds to wait."""
@@ -2504,10 +2605,12 @@ class Model:
         req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
                                      headers={"content-type": "application/json", "user-agent": USER_AGENT, **self.headers()})
         try:
-            with urllib.request.urlopen(req, timeout=900) as r:
+            with urllib.request.urlopen(req, timeout=1200) as r:
+                self.note_live(dict(r.headers))
                 return json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
             text = e.read().decode(errors="replace")
+            self.note_live(dict(e.headers or {}))
             wait, hint = retry_hint(dict(e.headers or {}), text)
             raise ApiError(e.code, text, wait, hint) from None
 
@@ -2969,13 +3072,7 @@ class Agent:
                 if not name or name not in self.cfg["models"]:
                     continue
                 m = Model(name, self.cfg["models"][name])
-                b, blocked, hits = m.bucket(), m.blocked_until(), m.limits_learned()
-                bits = [f"about {int(m.level())} of {int(b[0])} requests left (refills {b[1] * 60:g}/min)"] if b else []
-                if blocked > time.time():
-                    bits.append(f"limited until {time.strftime('%H:%M', time.localtime(blocked))}")
-                if hits:
-                    bits.append(f"ran out {len(hits)} time{'' if len(hits) == 1 else 's'}" + (f", lasting about {span_text(m.typical_limit())}"
-                                                                if m.typical_limit() and not b else ""))
+                bits = m.limit_bits()
                 rows.append(f"{'>' if name == self.model.name else ' '} {name}: " + ("; ".join(bits) or "no limits seen"))
             self.log("hobkin", "rate limits:\n" + "\n".join(rows))
         self.save_state()
@@ -4734,7 +4831,7 @@ class Agent:
                                "task": task[:300]}
             self.save_state()
             return (f"Brownie #{n} ({name}) is on it. Carry on with your own work: its report arrives as a message "
-                    "when it's done. Don't check on it or do its job in the meantime."), False
+                    f"when it's done. To see how it's going, its log is {cd}/out; don't do its job meanwhile."), False
         self.busy(f"waiting for brownie #{n}")
         start, reason = time.time(), None
         while True:
@@ -5847,13 +5944,14 @@ class Agent:
             other = Model(name, self.cfg["models"][name])
             if other.blocked_until() > time.time():
                 continue
-            b = other.bucket()
-            if b:
-                lvl = other.level()
+            if other.level() is None:                # nothing known: its API may say, if asked (a lookup, not a request)
+                other.peek()
+            lvl, cap = other.level(), other.capacity()
+            if lvl is not None:
                 if lvl < 1:
                     continue
-                score = lvl / b[0]
-            else:                                    # no bucket: by how long since it was last cut off
+                score = lvl / cap if cap else 0.5
+            else:                                    # nothing known at all: by how long since it was last cut off
                 hits = other.limits_learned()
                 rest = time.time() - hits[-1].get("last", hits[-1]["at"]) if hits else None
                 score = 1.0 if rest is None else min(1.0, rest / (other.typical_limit() or 3600))
@@ -6085,6 +6183,11 @@ class Agent:
             for i, b in enumerate(results):
                 which = "your last command" if i == len(results) - 1 else "the command before it"
                 carry.append(f"[Result of {which}]\n{clip(result_text(b['content']), 2000, 1500)}")
+            said = next(("\n".join(b["text"] for b in m["content"] if b.get("type") == "text").strip()
+                         for m in reversed(self.messages) if m["role"] == "assistant"
+                         and any(b.get("type") == "text" and b["text"].strip() for b in m["content"])), "")
+            if said:                                     # its own last words: where its next move was, word for word
+                carry.insert(0, f"[What you last said]\n{clip(said, 2000, 1000)}")
             carry += [b["text"] for b in self.messages[-1]["content"] if b.get("type") == "text"]
         text = (f"[Your context was compacted. Your compaction note (written by you, so check it against the real "
                 f"thing before you trust it):]\n\n{note}\n\n")
@@ -7220,6 +7323,28 @@ def chat_terminal(agent_id, d, fifo, recent, new_lines, color=False, view=None):
 
 
 # --- list
+def rate_limit_lines(names: list[str]) -> list[str]:
+    """Where the rate limits stand for the models these agents use and fall back to, one line each (models that
+    share an API, model and key are one line), for list and watch. Models with nothing known are left out."""
+    seen, out = set(), []
+    for name in names:
+        try:
+            cfg = load_config(os.path.join(HOME, name))
+        except SystemExit:
+            continue
+        for m in [cfg.get("model")] + list(cfg.get("fallback_models") or []):
+            if not m or m not in cfg["models"]:
+                continue
+            model = Model(m, cfg["models"][m])
+            if model.rate_file() in seen:
+                continue
+            seen.add(model.rate_file())
+            bits = model.limit_bits()
+            if bits:
+                out.append(f"{m}: " + "; ".join(bits))
+    return out
+
+
 def cmd_list():
     if not os.path.isdir(HOME):
         return print("no agents yet")
@@ -7231,6 +7356,9 @@ def cmd_list():
         status = (st.get("status") or "?") if is_running(d) else "stopped"
         last = [l for l in read(os.path.join(d, "out")).splitlines() if l and not l.startswith("    ")][-1:]
         print(f"{name:10} {status:8} {services.get(name, ''):18} {st.get('model', '')[:40]:40} {last[0][:60] if last else ''}")
+    limits = rate_limit_lines(names)
+    if limits:
+        print("\nrate limits:\n" + "\n".join("  " + x for x in limits))
 
 
 # --- watch: one screen for every agent on an incident
@@ -7298,6 +7426,8 @@ def watch_screen(ids: list[str], incident: str | None, width: int, height: int, 
     title = "hobkin watch" + (f" · incident {', '.join(sorted(incidents))}" if incidents else "") + \
         f" · {time.strftime('%H:%M:%S')}"
     lines.append(paint_(f" {title} ".ljust(width), 1, 38, 5, 16, 48, 5, 214))
+    for row in rate_limit_lines(list(agents)):                  # where each model's rate limit stands
+        lines.append(fit(paint_(f" ⏳ {row}", 2)))
     totals = {"commands": 0, "file changes": 0, "outside the workspace": 0, "flagged": 0, "stopped by a hold": 0,
               "holds overridden": 0}
     for a in agents:

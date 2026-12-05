@@ -369,6 +369,16 @@ are; if it's left out and there's only one model, that one is used.
   `rate_limit_switch_after` (60 seconds; `null` always waits), to the one rested
   longest. It says so in the log (with when the empty one will be full again) and
   through `alert_command`. With nowhere to go, it waits, as below.
+- **It reads what the API says.** Most APIs report their limits on every response
+  (`anthropic-ratelimit-requests-remaining`, `x-ratelimit-remaining-requests`, their
+  limits and reset times, and the same for tokens); an API with its own names gets
+  them in `"rate_limit": {"headers": {"remaining": "...", "limit": "...", "reset":
+  "..."}}`. hobkin keeps the latest in `_shared/` for every hobkin on the key, and for
+  15 minutes those numbers are the level (less the requests since, plus a bucket's
+  refill). Choosing where to switch, a model it knows nothing about is looked up
+  first (its API's model info, not a request), in case the answer says. `hobkin list`
+  and `hobkin watch` show where each model stands: `claude: about 212 of 300 requests
+  left (the API said, 2m ago); 45,000 of 80,000 tokens left`.
 - **It keeps count.** Every request is logged in `_shared/` (for a day), by every
   hobkin on the same API, model and key, so a bucket's level is worked out from
   when it last ran dry, its refill rate and every request since, whoever made it.
@@ -452,7 +462,7 @@ about 21,000 tokens (memory 5.1 KB, blooper reel 2 KB)`.
   it, every time: at 500k tokens, that's most of the bill. Guided mode shows them
   live, every step.
 - **What carries over a summary** is its compaction note plus its open goal, word
-  for word. The note is its own summary, including, for each file it read, what
+  for word, and mid-task, its own last words (where its next move was). The note is its own summary, including, for each file it read, what
   it'll need from it later; the goal is the plan, so it picks up at the first
   unticked step. Mid-task, the last two command results come over too (shortened),
   so what it was just looking at isn't lost.
