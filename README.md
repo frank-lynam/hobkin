@@ -593,19 +593,12 @@ default; the agent can ask for any longer timeout on a command),
   screen so far; with no command it just shows the screen. A command that stops at
   a password or code prompt is handed back to you to type. Announce-first applies,
   as in bash.
-- **`pair`** pairs it with another hobkin here: the partner gets a digest of what
-  it does (what it says, commands with their last line of output, edits with the
-  text changed, files written) at the end of each turn and every 15 calls in a long
-  one, as messages from it, told it's the navigator: speak up (`send`) only for a
-  bug, a risk, a better way. `"focus"` says what to watch hardest; `"stop": true`
-  ends it. The instructions lean into peer review generally: ask a neighbour (or a
-  fresh brownie) to review what matters, review with a hot take, what was checked,
-  and findings by file and line, and take a review like cake.
-- **`tune`** lets the agent change its own harness settings, kept in its
-  `state.json` over config: `compact_at`, `compact_early`, `context_budget`,
-  `guided`, `drive_max_pushes`, `bash_timeout`, `output_limit` and
-  `rate_limit_switch_after`, each range-checked. Nothing that loosens safety or
-  spends more (safe mode, budgets, announcements) is on the list.
+- **Peer review:** the instructions lean into it. When a hobkin finishes something
+  that matters, it asks another running hobkin to review it (`hobkin list` for
+  who's up, `hobkin send NAME "[review] ..."` with where the work is and what to
+  look hard at), and carries on meanwhile; the review comes back as a message.
+  Reviews start with a hot take, then what was checked, then findings by file and
+  line; a review of its own work is taken like cake.
 - **Several looks at once:** a reply with only reads, fetches, searches and image
   views runs them all at the same time.
   - **Where it lives:** in the agent's own `brownies/` folder (not in `hobkin

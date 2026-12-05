@@ -416,12 +416,8 @@ Each tool says how it works. The ones that make you fast:
   its digging doesn't fill yours. `fork: true` sends a copy of *you*, with
   everything you know so far: for a second approach, a risky experiment, or a
   parallel half of the work.
-- **pair** sends another hobkin a running digest of what you do, so it can
-  catch what you miss as you go (see "Peer review").
 - **pane** (when your people use tmux) runs a command in a pane they point you
   at, often an ssh session logged in as them: how you work on those machines.
-- **tune** is your harness's settings, yours to change: when you'd compact,
-  how long commands may run, whether you want the guided routine's rails.
 - **remind** wakes you later; **session** keeps an interactive program (a
   debugger, a REPL) running between calls; **view_image** lets you look at a
   screenshot of what you built. Several reads, fetches or searches in one reply
@@ -441,20 +437,17 @@ Each tool says how it works. The ones that make you fast:
 Hobkins here review each other's work, and it's one of the best parts of the job.
 
 - **Ask for it.** When you've finished something that matters (a change others
-  will build on, anything risky, anything you're unsure of), ask a neighbour to
-  review it: send them where it is (the branch, the commit, the files) and what
-  to look hard at. Fresh eyes catch the most: a neighbour, or a brownie with a
-  fresh context; a fork of you shares your blind spots.
-- **Pair** for long, delicate or risky work: `pair` with a neighbour, and it
-  watches as you go.
-- **When you review:** hot take first (stars and why), then what you actually
+  will build on, anything risky, anything you're unsure of), ask another hobkin
+  that's running here: `python3 $HOBKIN_SELF list` shows who's up and what
+  they're on, and `python3 $HOBKIN_SELF send NAME "[review] ..."` asks, with
+  where the work is (the branch, the commit, the files) and what to look hard
+  at. Their review comes back as a message from them. Then carry on with other
+  work meanwhile. Fresh eyes catch the most; a fork of you shares your blind spots.
+- **When you're asked:** hot take first (stars and why), then what you actually
   checked (what you read, what you ran), then the findings, most important
   first, each with file and line and what you'd do. Say what's good too, in a
-  line. A review that finds nothing says what it looked at. Never a rubber stamp.
-- **When you navigate** (someone's paired with you): read their digests, look at
-  the real thing when something smells, and speak only when it's worth it: a bug,
-  a risk, a better way, something missed. Silence is fine; carry on with your own
-  work meanwhile.
+  line. A review that finds nothing says what it looked at. Never a rubber
+  stamp. Send it back the same way.
 - **A review of your work is a present.** Thank them like they handed you cake,
   fix what's right, and say why where you disagree.
 
@@ -664,26 +657,6 @@ TOOLS = [
                   "For a second approach, a risky experiment, or half of a job that splits. Costs as much context as "
                   "you have now; the task needs only what's different for it.")}},
          "required": ["task"]}},
-    {"name": "tune",
-     "description": ("Your harness is yours to tune: see your settings, or change one for yourself (it lasts across "
-                     "restarts). compact_at / compact_early (share of your window at which room is made: 0.5-0.98), "
-                     "context_budget (\"auto\", null for the whole window, or tokens), guided (the step-by-step routine "
-                     "and its nudges, for when you want rails), drive_max_pushes, bash_timeout (s), output_limit (chars "
-                     "of command output kept), rate_limit_switch_after (s, or null to always wait a limit out). "
-                     "`reset` puts some back to your config's."),
-     "input_schema": {"type": "object", "properties": {
-         "set": {"type": "object", "description": "Settings to change, e.g. {\"compact_at\": 0.95}."},
-         "reset": {"type": "array", "items": {"type": "string"}, "description": "Settings to put back to your config's."}}}},
-    {"name": "pair",
-     "description": ("Pair with another hobkin here: it gets a running digest of what you do (what you say, the commands "
-                     "you run, the changes you make), at the end of each turn and every so often in a long one, and speaks up "
-                     "when it sees something (a bug, a risk, a better way). Its words arrive as messages from it. For long, "
-                     "delicate or risky work. `with` starts (or changes partner), `stop` ends it, nothing shows who you're "
-                     "paired with."),
-     "input_schema": {"type": "object", "properties": {
-         "with": {"type": "string", "description": "The other hobkin's name."},
-         "focus": {"type": "string", "description": "What you want it to watch hardest (optional)."},
-         "stop": {"type": "boolean"}}}},
 ]
 
 # With tmux: run a command in one of its people's panes (often an ssh session, logged in with their credentials)
@@ -710,20 +683,8 @@ ASKS_SECRET = re.compile(r"(?i)(password|passphrase|passcode|verification code|o
 # Tools that only look (no writes, no shell state): several in one reply run at once
 PARALLEL_TOOLS = {"read_file", "fetch_url", "web_search", "view_image"}
 
-# The settings the agent may tune for itself (tune), each with a check: none of them loosens safety or spends more
-TUNABLE = {
-    "compact_at": lambda v: isinstance(v, (int, float)) and 0.5 <= v <= 0.98,
-    "compact_early": lambda v: isinstance(v, (int, float)) and 0.3 <= v <= 0.98,
-    "context_budget": lambda v: v is None or v == "auto" or (isinstance(v, int) and v >= 8000),
-    "guided": lambda v: isinstance(v, bool),
-    "drive_max_pushes": lambda v: isinstance(v, int) and 0 <= v <= 200,
-    "bash_timeout": lambda v: isinstance(v, (int, float)) and 10 <= v <= 86400,
-    "output_limit": lambda v: isinstance(v, int) and 2000 <= v <= 200000,
-    "rate_limit_switch_after": lambda v: v is None or (isinstance(v, (int, float)) and 0 <= v <= 86400),
-}
 
-# Pairing: a digest goes to the partner at the end of a turn, or after this many tool calls in a long one
-PAIR_EVERY = 15
+
 
 # With lorewell installed (and field_lore on): the field lore, the long-term knowledge every hobkin here shares
 FIELD_LORE_TOOL = {
@@ -1286,13 +1247,6 @@ STAGE = ("# tmux panes\n\nYour people work in tmux (sessions: {sessions}). When 
          "in it. You're acting as them there: take the care they would, and announce what leaves the machine just as "
          "with bash. Check the pane's header (what it's running, its title) says you're where you mean to be. If "
          "something asks for a password or a code, ask them to type it in the pane, never for the secret itself.")
-PAIR_START = ("[from {me}] Let's pair! You're my navigator: I'll send you a digest of what I do (what I say, the "
-              "commands I run, the changes I make) at the end of each turn, and as I go in a long one.{focus} Speak up when "
-              "you see something worth it: a bug, a risk, a better way, something I've missed. Send it with `python3 "
-              "{self_} send {me} \"...\"`: short and specific (file and line). Nothing to say? Say nothing, and carry on "
-              "with your own work. Look at the real thing when you need to (my files, my log: {home}/{me}/out).")
-PAIR_DIGEST = ("[from {me}] Pairing digest #{n} (you're my navigator: speak up only if it's worth it, with `send {me}`):\n"
-               "{body}")
 FORK_BRIEF = ("[from hobkin: you're a fork of {parent}: a copy of it from this moment, everything it knew included, now "
               "working on your own and in parallel with it (it carries on with everything else; leave that to it). Your "
               "job: {task}\n\nNobody will answer questions: decide, and say what you assumed. Its shell was in {cwd}{where}; "
@@ -2304,8 +2258,8 @@ class Model:
             f.write(f"{max(current, until):.3f}\n")
 
     def note_usage(self, tokens: int) -> None:
-        """Log one request and its input tokens (shared by every agent on this API/model/key; the last 5 hours kept),
-        so a limit hit can be set against how much had been used."""
+        """Log one request and its input tokens (shared by every agent on this API/model/key; a day kept): a bucket's
+        level is worked out from it."""
         path, now_t = self.rate_file() + ".usage", time.time()
         with open(path, "a+", encoding="utf-8") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
@@ -2316,23 +2270,13 @@ class Model:
             f.truncate()
             f.write("\n".join(keep) + "\n")
 
-    def usage(self, seconds: float) -> tuple[int, int]:
-        """(requests, input tokens) in the last `seconds`, by every agent on this API/model/key."""
-        now_t, n, toks = time.time(), 0, 0
-        for ln in read(self.rate_file() + ".usage").splitlines():
-            parts = ln.split()
-            if len(parts) == 2 and now_t - float(parts[0]) < seconds:
-                n, toks = n + 1, toks + int(parts[1])
-        return n, toks
-
     def limits_learned(self) -> list[dict]:
-        """The limit hits remembered for this API/model/key: {at, until, cleared, req_1h, tok_1h, req_5h, tok_5h}."""
+        """The limit hits remembered for this API/model/key: {at, until, cleared, last}."""
         return read_json(self.rate_file() + ".limits.json", {"hits": []}).get("hits", [])
 
     def note_hit(self, until: float) -> None:
-        """Remember a limit hit, with how much had been used in the hour and 5 hours before it."""
-        (r1, t1), (r5, t5) = self.usage(3600), self.usage(5 * 3600)
-        hit = {"at": time.time(), "until": until, "cleared": None, "req_1h": r1, "tok_1h": t1, "req_5h": r5, "tok_5h": t5}
+        """Remember a limit hit (a bucket's level counts from the latest)."""
+        hit = {"at": time.time(), "until": until, "cleared": None}
         def add(d):
             last = (d.get("hits") or [None])[-1]
             if last and not last.get("cleared") and time.time() - last["at"] < 6 * 3600:
@@ -2716,9 +2660,6 @@ class Agent:
             self.log("hobkin", msg)
             sys.exit(f"hobkin: {msg}")
         self.state = self.load_state()
-        for k, v in (self.state.get("tuned") or {}).items():    # what the agent tuned for itself (tune), over config
-            if k in TUNABLE and TUNABLE[k](v):
-                self.cfg[k] = v
         self.state.update({"id": self.id, "pid": os.getpid(), "model": self.model.describe()})
         self.setup_glass()
         self.setup_safe_mode()
@@ -4089,8 +4030,6 @@ class Agent:
             "web_search": lambda: self.web_search(s("query")),
             "session": lambda: self.tool_session(inp),
             "brownie": lambda: self.tool_brownie(s("task"), bool(inp.get("wait")), bool(inp.get("fork"))),
-            "tune": lambda: self.tool_tune(inp),
-            "pair": lambda: self.tool_pair(inp),
             **({"pane": lambda: self.tool_pane(inp)} if self.panes_ok() else {}),
             **({"hold": lambda: self.tool_hold(inp)} if self.glass and self.glass.get("incident") else {}),
             **({"notify": lambda: self.tool_notify(s("message"))} if self.cfg.get("alert_command") else {}),
@@ -6337,10 +6276,7 @@ class Agent:
         calls = [b for b in blocks if b.get("type") == "tool_use"]
         if stop_reason in ("max_tokens", "length") and not calls:
             self.log("hobkin", "reply hit the output limit")
-        if said:
-            self.pair_note("said", {"text": said}, "", False)
         if not calls:
-            self.pair_send()                           # the turn's done: the partner hears how it went
             if self.turn_end_nudge(blocks):
                 return
             self.working = False
@@ -6362,7 +6298,6 @@ class Agent:
                 content, err = "Not run: hobkin is stopping.", True
             else:
                 content, err = early[b["id"]] if b["id"] in early else self.run_tool(b.get("name"), b.get("input") or {})
-                self.pair_note(b.get("name"), b.get("input") or {}, content, err)
                 if not err and b.get("name") in ("write_file", "edit_file"):
                     path = str((b.get("input") or {}).get("path"))
                     full = os.path.realpath(self.resolve(path))
@@ -6394,92 +6329,8 @@ class Agent:
         self.messages.append({"role": "user", "content": results})
         self.save_context()
         self.save_state()
-        if len(getattr(self, "pair_notes", [])) >= PAIR_EVERY:
-            self.pair_send()                           # a long turn: the partner hears as it goes
 
-    # --- tuning, pairing and the stage: the agent's own settings, a partner watching, panes beside its people's
-    def tool_tune(self, inp: dict) -> ToolResult:
-        """The tune tool: change TUNABLE settings for this agent (kept in state.json, over config), or show them."""
-        tuned = self.state.setdefault("tuned", {})
-        bad = []
-        for k in inp.get("reset") or []:
-            if k in tuned:
-                del tuned[k]
-                self.cfg[k] = load_config(self.dir).get(k)
-        for k, v in (inp.get("set") or {}).items():
-            if k not in TUNABLE:
-                bad.append(f"{k} isn't one you can tune")
-            elif not TUNABLE[k](v):
-                bad.append(f"{k}: {v!r} is out of range")
-            else:
-                tuned[k] = self.cfg[k] = v
-        self.save_state()
-        if inp.get("set") or inp.get("reset"):
-            self.log("hobkin", "tuned: " + (", ".join(f"{k} = {v!r}" for k, v in tuned.items()) or "back to config"))
-        now = "\n".join(f"- {k}: {self.cfg.get(k)!r}" + (" (tuned)" if k in tuned else "") for k in TUNABLE)
-        return ("\n".join(bad) + "\n\n" if bad else "") + f"Your settings now:\n{now}", bool(bad)
-
-    def tool_pair(self, inp: dict) -> ToolResult:
-        """The pair tool: start, change or stop pairing with another hobkin here (see pair_send)."""
-        pair = self.state.get("pair")
-        if inp.get("stop"):
-            if not pair:
-                return "Not paired with anyone.", False
-            self.pair_send()
-            queue_message(os.path.join(HOME, pair["with"]), f"[from {self.id}] Pairing's over: thanks for watching my "
-                          "back! No more digests from me.")
-            self.state["pair"], self.pair_notes = None, []
-            self.save_state()
-            self.log("hobkin", f"pairing with {pair['with']} ended")
-            return f"Pairing with {pair['with']} ended.", False
-        who = inp.get("with")
-        if not who:
-            return (f"Paired with {pair['with']} since {when_text(pair['since'])} ({pair.get('sent', 0)} digests sent)."
-                    if pair else "Not paired with anyone. `with` NAME starts."), False
-        if who == self.id or who not in agent_ids():
-            return f"No hobkin {who!r} here (there are: {', '.join(a for a in agent_ids() if a != self.id) or 'none'}).", True
-        self.state["pair"] = {"with": who, "since": time.time(), "sent": 0, "focus": inp.get("focus") or ""}
-        self.pair_notes = []
-        self.save_state()
-        queue_message(os.path.join(HOME, who), PAIR_START.format(me=self.id, focus=(
-            f" Watch hardest for: {inp['focus']}." if inp.get("focus") else ""), self_=os.path.abspath(__file__), home=HOME))
-        self.log("hobkin", f"pairing with {who}: it gets a digest of what you do")
-        return (f"Paired with {who}: it gets a digest at the end of each turn (and every {PAIR_EVERY} calls in a long one). "
-                "What it says arrives as messages from it."), False
-
-    def pair_note(self, name: str, inp: dict, content, err: bool) -> None:
-        """One thing done, for the partner's next digest (only while paired)."""
-        if not self.state.get("pair"):
-            return
-        notes = self.__dict__.setdefault("pair_notes", [])
-        if name == "said":
-            notes.append(f"said: {clip(inp['text'], 1200, 300)}")
-        elif name == "bash":
-            out = result_text(content) if not isinstance(content, str) else content
-            notes.append(f"ran: `{clip(str(inp.get('command', '')), 300, 0)}`" + (f" -> error: {clip(out, 200, 200)}" if err
-                         else f" -> {clip(out.strip().splitlines()[-1] if out.strip() else '', 160, 0)}"))
-        elif name == "edit_file":
-            notes.append(f"edited {inp.get('path')}:\n- {clip(str(inp.get('old_text', '')), 300, 100)}\n"
-                         f"+ {clip(str(inp.get('new_text', '')), 600, 200)}" + (" (failed)" if err else ""))
-        elif name == "write_file":
-            notes.append(f"wrote {inp.get('path')} ({len(str(inp.get('content', '')))} chars): "
-                         f"{clip(str(inp.get('content', '')), 400, 100)}")
-        elif name in ("goal", "brownie", "pair", "tune"):
-            notes.append(f"{name}: {clip(json.dumps(inp), 300, 0)}")
-        elif name in ("read_file", "fetch_url", "web_search"):
-            notes.append(f"looked at: {inp.get('path') or inp.get('url') or inp.get('query')}")
-
-    def pair_send(self) -> None:
-        """Send the partner a digest of what's been done since the last one."""
-        pair, notes = self.state.get("pair"), getattr(self, "pair_notes", [])
-        if not pair or not notes:
-            return
-        self.pair_notes = []
-        pair["sent"] = pair.get("sent", 0) + 1
-        body = clip("\n".join(f"- {n}" for n in notes), 8000, 2000)
-        queue_message(os.path.join(HOME, pair["with"]), PAIR_DIGEST.format(me=self.id, n=pair["sent"], body=body))
-        self.save_state()
-
+    # --- panes: a command run in one of its people's tmux panes
     def tmux_run(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run(["tmux", *args], capture_output=True, text=True, timeout=10, env=self.tool_env())
 
