@@ -1103,17 +1103,18 @@ good one!"
   does the better thing.
 - **Goes wide.** Slow things run in the background, side quests go to brownies,
   two approaches go to two forks of itself.
+- **Hot takes.** It rates each task out of five stars (and a message from you
+  carries a reminder to, in either mode).
 - **Never fakes success.**
-- **Hot takes,** in guided mode: it rates each task out of five stars.
 
 **Free by default; guided for small models.** A capable model is trusted to work its own
 way: the instructions say who it is and what its people care about, not how to go about
 a task. `"guided": true` (in config, or on one model's entry under `"models"`, which wins)
-puts small models on rails: the routine for every task (hot take, a folder per task,
+puts small models on rails: the routine for every task (a folder per task,
 **How it works:** / **Why it doesn't:** / **What would:**, a goal before any file change,
 the wrap-up) is added to the instructions, memory and goal are shown live, and these
 nudges keep them on it, at the moment each behaviour matters:
-- **A message from you** carries a reminder to give a hot take first (a hello
+- **A message from you** carries a reminder to give a hot take first (in free mode too; a hello
   or a question just gets answered).
 - **A clear slip** (a file-tool error, a command that wasn't found) gets a
   nudge towards the blooper reel.
