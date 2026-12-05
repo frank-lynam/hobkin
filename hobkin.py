@@ -7182,10 +7182,9 @@ def cmd_chat(agent_id, level=0):
         pos += cut
         return chat_view(chunk[:cut].decode(errors="replace").splitlines(), own, view["level"], st, color, agent_id)
 
-    if sys.stdin.isatty():
-        if sys.stdout.isatty():
-            show_banner(agent_id, color)
-        return chat_terminal(agent_id, d, fifo, recent, new_lines, color, view)
+    if sys.stdin.isatty():                                  # the antlers mark where you joined: after what came before
+        intro = (lambda: print() or show_banner(agent_id, color)) if sys.stdout.isatty() else None
+        return chat_terminal(agent_id, d, fifo, recent, new_lines, color, view, intro)
     sent_at, eof = 0.0, False
     try:
         while True:
@@ -7320,7 +7319,7 @@ def show_level(view: dict, arg: str) -> str:
     return f"(showing: {now}: {SHOWS[now]}; /show {' | '.join(CHAT_LEVELS)})"
 
 
-def chat_terminal(agent_id, d, fifo, recent, new_lines, color=False, view=None):
+def chat_terminal(agent_id, d, fifo, recent, new_lines, color=False, view=None, intro=None):
     """The interactive side of chat. With hearthside installed (pip install hearthside), its editor: multi-line
     input, a status bar, output above the prompt. Without it, the plain fallback: lines in, output printed as
     it comes (it can land in what you're typing, on screen only), a line ending in \\ carries on to the next."""
@@ -7359,6 +7358,21 @@ def chat_terminal(agent_id, d, fifo, recent, new_lines, color=False, view=None):
             pass
         return " · ".join(b for b in bits if b)
 
+    def earlier(n):
+        """The n-th conversation before this one (1: the one just before), from the archive compaction keeps, as
+        (when it was put away, its lines as chat shows them); None when there are no more."""
+        logs = sorted((f for f in os.listdir(os.path.join(d, "archive")) if f.startswith("out-") and f.endswith(".log")),
+                      reverse=True) if os.path.isdir(os.path.join(d, "archive")) else []
+        if n > len(logs):
+            return None
+        name = logs[n - 1]
+        m = re.match(r"out-(\d{8})-(\d{6})", name)
+        label = ("set aside " + datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").strftime("%a %-d %b %H:%M")
+                 ) if m else name
+        lines = chat_view(read(os.path.join(d, "archive", name)).splitlines(), "\0", view["level"], {}, color, agent_id,
+                          (operator_label(load_config(d)), chat_rule(color)))
+        return label, lines
+
     send(f"/hello {os.getcwd()}")                           # the agent says hi first (and knows where you are)
     try:                                                       # HOBKIN_CHAT=plain: the fallback, even with it
         import hearthside
@@ -7368,7 +7382,8 @@ def chat_terminal(agent_id, d, fifo, recent, new_lines, color=False, view=None):
         hearthside = None
     if hearthside:
         try:
-            extra = {"status": status, "info": info, "history": history + "-hearthside", "local": local,
+            extra = {"status": status, "info": info, "earlier": earlier, "intro": intro,
+                     "history": history + "-hearthside", "local": local,
                      "commands": {c: line for c, (_, line, _) in COMMAND_HELP.items()},
                      "backlog": lambda: chat_view(read(os.path.join(d, "out")).splitlines(), "\0", view["level"], {},
                                                   color, agent_id, (operator_label(load_config(d)), chat_rule(color))),   # PgUp: since compaction
@@ -7376,6 +7391,8 @@ def chat_terminal(agent_id, d, fifo, recent, new_lines, color=False, view=None):
                                    "/show": lambda: [(n, SHOWS[n]) for n in CHAT_LEVELS],
                                    "/help": lambda: [(c[1:], line) for c, (_, line, _) in COMMAND_HELP.items()]}}
             takes = inspect.signature(hearthside.chat).parameters          # an older hearthside: what it knows
+            if intro and "intro" not in takes:                          # (and the antlers where they used to be)
+                intro()
             return hearthside.chat(agent_id, recent, new_lines, send, **{k: v for k, v in extra.items() if k in takes})
         finally:
             os.close(fifo)
@@ -7387,6 +7404,8 @@ def chat_terminal(agent_id, d, fifo, recent, new_lines, color=False, view=None):
         readline = None if "readline" not in sys.modules else sys.modules["readline"]
     for line in recent:
         print(line)
+    if intro:
+        intro()
     print(f"-- chatting with {agent_id}: Enter sends; end a line with \\ to carry on to the next; /help for commands; "
           "Ctrl-C drops a line, Ctrl-D leaves. (pip install hearthside for the full editor) --", flush=True)
     done = threading.Event()
