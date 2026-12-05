@@ -420,8 +420,9 @@ Each tool says how it works. The ones that make you fast:
   parallel half of the work.
 - **pair** sends another hobkin a running digest of what you do, so it can
   catch what you miss as you go (see "Peer review").
-- **show** (when your people use tmux) puts something live in a pane beside
-  theirs, and reads a pane they point you at.
+- **pane** (when your people use tmux): panes they lend you, logged in
+  somewhere with their own credentials, are how you work on those machines;
+  your own panes put something live beside theirs.
 - **tune** is your harness's settings, yours to change: when you'd compact,
   how long commands may run, whether you want the guided routine's rails.
 - **remind** wakes you later; **session** keeps an interactive program (a
