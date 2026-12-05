@@ -6996,24 +6996,43 @@ CHAT_LEVELS = ("talk", "chores", "tools", "full")
 # Colour in chat (only on a terminal, and not with NO_COLOR set): who's talking, `code` and file
 # paths in green, **bold**, links underlined, tool calls dimmed, failed commands in red.
 ANSI = {"dim": "\x1b[2m", "bold": "\x1b[1m", "magenta": "\x1b[35m", "green": "\x1b[32m", "blue": "\x1b[34m",
-        "yellow": "\x1b[33m", "red": "\x1b[31m", "under": "\x1b[4m", "off": "\x1b[0m"}
+        "yellow": "\x1b[33m", "red": "\x1b[31m", "under": "\x1b[4m", "off": "\x1b[0m", "italic": "\x1b[3m",
+        "code": "\x1b[32;48;5;236m", "heading": "\x1b[1;38;5;223m", "quote": "\x1b[2;3m"}
 PATH_RE = re.compile(r"(?<![\w/.:-])(~?/[\w.@+-]+(?:/[\w.@+-]*)*|\.{1,2}/[\w.@+/-]+|[\w-]+(?:/[\w.@+-]+)+"
                      r"|[\w-]+\.(?:py|js|ts|tsx|jsx|md|json|jsonl|sh|txt|html|css|toml|ya?ml|cfg|ini|log|csv|sql|go|rs|"
                      r"c|h|cpp|java|kt|rb|php|lock|env|service|timer|png|jpe?g|gif|svg|pdf|zip|gz|tar|apk))(?![\w/])")
 
 
 def paint(text: str) -> str:
-    """A message's text for the terminal: `code` green (backticks dropped), **bold** bold, links
-    underlined, file paths green, # headings bold."""
+    """A line of a message for the terminal, Markdown made to look like what it means: `code` green on a faint
+    background (backticks dropped), **bold**, *italic*, ~~struck~~, links underlined, file paths green, # headings
+    bold and warm, --- a thin rule, > quotes dimmed behind a bar. Its indent is kept."""
     a = ANSI
-    if re.match(r"#{1,4} ", text):
-        return a["bold"] + text.lstrip("# ") + a["off"]
+    indent = text[:len(text) - len(text.lstrip(" "))]
+    body = text[len(indent):]
+    m = re.match(r"#{1,6} +(.*)", body)
+    if m:
+        return indent + a["heading"] + inline(m.group(1)) + a["off"]
+    if re.fullmatch(r"(-{3,}|\*{3,}|_{3,})\s*", body):
+        return indent + a["dim"] + "─" * 40 + a["off"]
+    m = re.match(r"> ?(.*)", body)
+    if m:
+        return indent + a["dim"] + "▎ " + a["off"] + a["quote"] + inline(m.group(1)).replace(a["off"], a["off"] + a["quote"]) + a["off"]
+    return indent + inline(body)
+
+
+def inline(text: str) -> str:
+    """Inline Markdown in colour (see paint)."""
+    a = ANSI
     out = []
     for i, part in enumerate(re.split(r"`([^`\n]+)`", text)):
         if i % 2:
-            out.append(a["green"] + part + a["off"])
+            out.append(a["code"] + part + a["off"])
             continue
         part = re.sub(r"\*\*([^*\n]+)\*\*", lambda m: a["bold"] + m.group(1) + a["off"], part)
+        part = re.sub(r"(?<![\w*])\*(?![\s*])([^*\n]+?)(?<!\s)\*(?![\w*])", lambda m: a["italic"] + m.group(1) + "\x1b[23m", part)
+        part = re.sub(r"(?<![\w])_(?![\s_])([^_\n]+?)(?<!\s)_(?![\w])", lambda m: a["italic"] + m.group(1) + "\x1b[23m", part)
+        part = re.sub(r"~~([^~\n]+)~~", lambda m: "\x1b[9m" + m.group(1) + "\x1b[29m", part)
         part = re.sub(r"https?://[^\s)>\]]*[^\s)>\].,;:!?'\"]", lambda m: a["under"] + m.group(0) + a["off"], part)
         part = re.sub(r"(?<!\x1b\[)" + PATH_RE.pattern,
                       lambda m: m.group(0) if m.group(0).startswith(("http", "//")) else a["green"] + m.group(0) + a["off"], part)
@@ -7031,9 +7050,10 @@ def paint_header(line: str, who: str, text: str, own: str, name: str | None = No
         return f'{a["dim"]}{clock} {who}> {text}{a["off"]}'
     if who in QUIET_WHO:                              # housekeeping: dim, the agent's aside under its name
         return f'{a["dim"]}{clock} {(name or "agent") + " (aside)" if who == "aside" else who}> {text}{a["off"]}'
-    label = (a["magenta"] + a["bold"]) if who == "agent" else a["yellow"] if who == "hobkin" else (a["blue"] + a["bold"])
-    body = paint(text) if who != "hobkin" else a["dim"] + text + a["off"]
-    return f'{a["dim"]}{clock}{a["off"]} {label}{name if who == "agent" and name else who}>{a["off"]} {body}'
+    if who == "hobkin":                               # hobkin's own notices: one quiet line
+        return f'{a["dim"]}{clock[:5]}{a["off"]} {a["yellow"]}◆{a["off"]} {a["dim"]}{text}{a["off"]}'
+    label = (a["magenta"] + a["bold"]) if who == "agent" else (a["blue"] + a["bold"])
+    return f'{label}● {name if who == "agent" and name else who}{a["off"]} {a["dim"]}{clock[:5]}{a["off"]}'
 
 
 def chat_rule(color: bool = False) -> str:
@@ -7073,7 +7093,18 @@ def chat_view(lines: list[str], own: str, level, st: dict, color: bool = False, 
             line = line[11:]                                     # drop the date
             if color:
                 who_, _, text_ = line[9:].partition("> ")
-                line = paint_header(line, who_, text_, own, name)
+                header = paint_header(line, who_, text_, own, name)
+                if who_ not in TOOL_WHO and who_ not in QUIET_WHO and who_ not in ("hobkin", "="):
+                    shown += ["", header]                        # a message: its header on a line of its own, air above,
+                    line = "    " + text_                        # and its first line goes on as the rest of it does
+                    st["fence"] = False
+                    if line[4:].lstrip().startswith("```"):
+                        st["fence"] = True
+                        shown.append(ANSI["dim"] + line[4:] + ANSI["off"])
+                    else:
+                        shown.append(paint(line))
+                    continue
+                line = header
             elif who in ("agent", "aside") and name:
                 line = line[:9] + name + (" (aside)" if who == "aside" else "") + line[14:]
             shown.append(line)
@@ -7130,8 +7161,14 @@ def cmd_chat(agent_id, level=0):
     color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
     me = own[:-2]
     view = {"level": level}                                    # /show changes it as you go
-    recent = chat_view(raw[-400:], "\0", level, {}, color, agent_id,     # the recent past, your own lines included
-                       (me, chat_rule(color)) if sys.stdin.isatty() else None)[-12:]
+    tail = raw[-400:]
+    while len(tail) > 1 and tail[0].startswith("    "):          # start at a message, not partway (a code block's middle)
+        tail = tail[1:]
+    view_ = chat_view(tail, "\0", level, {}, color, agent_id,     # the recent past, your own lines included
+                      (me, chat_rule(color)) if sys.stdin.isatty() else None)
+    starts = [i for i, ln in enumerate(view_) if ln == "" or "\u25cf " in ln[:24]]   # where messages begin
+    at = max([i for i in starts if len(view_) - i >= 12] or [0])       # at least a dozen lines, from a message's start
+    recent = view_[max(at, len(view_) - 80):]
     st = {}
 
     def new_lines():
@@ -7300,6 +7337,28 @@ def chat_terminal(agent_id, d, fifo, recent, new_lines, color=False, view=None):
             return f"{agent_id} is {b['what']} ({span_text(time.time() - float(b['since']))})"
         return f"{agent_id} is {now}" if now.startswith(("working", "waiting", "paused", "error")) else None
 
+    def info():
+        """The status bar's right-hand side: the model (short), how full the context is, what's left of its rate limit."""
+        st = read_json(os.path.join(d, "state.json"), {})
+        bits, described = [], st.get("model") or ""
+        m = re.search(r"\((\S+)", described)
+        bits.append((m.group(1) if m else described).split("/")[-1][:32])
+        window, used = st.get("context_tokens"), st.get("last_input_tokens")
+        if window and used:
+            bits.append(f"ctx {round(100 * used / window)}%")
+        try:
+            cfg, name = load_config(d), described.split(" (")[0]
+            if name in cfg["models"]:
+                model = Model(name, cfg["models"][name])
+                lvl, cap, blocked = model.level(), model.capacity(), model.blocked_until()
+                if blocked > time.time():
+                    bits.append(f"limited till {time.strftime('%H:%M', time.localtime(blocked))}")
+                elif lvl is not None:
+                    bits.append(f"{int(lvl)}" + (f"/{int(cap)}" if cap else "") + " left")
+        except (SystemExit, OSError, ValueError, KeyError):
+            pass
+        return " · ".join(b for b in bits if b)
+
     send(f"/hello {os.getcwd()}")                           # the agent says hi first (and knows where you are)
     try:                                                       # HOBKIN_CHAT=plain: the fallback, even with it
         import hearthside
@@ -7309,7 +7368,7 @@ def chat_terminal(agent_id, d, fifo, recent, new_lines, color=False, view=None):
         hearthside = None
     if hearthside:
         try:
-            extra = {"status": status, "history": history + "-hearthside", "local": local,
+            extra = {"status": status, "info": info, "history": history + "-hearthside", "local": local,
                      "commands": {c: line for c, (_, line, _) in COMMAND_HELP.items()},
                      "backlog": lambda: chat_view(read(os.path.join(d, "out")).splitlines(), "\0", view["level"], {},
                                                   color, agent_id, (operator_label(load_config(d)), chat_rule(color))),   # PgUp: since compaction
