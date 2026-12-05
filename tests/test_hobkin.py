@@ -13,7 +13,9 @@ def mock(port, ctx, listctx="list"):
     p = subprocess.Popen([sys.executable, os.path.join(HERE, "fake_api.py"), str(port), str(ctx), listctx]); procs.append(p); time.sleep(0.5); return p
 def home(name, model_cfg, extra=None):
     h = os.path.join(BASE, name); os.makedirs(h + "/_shared", exist_ok=True)
-    cfg = {"model": "m", "models": {"m": model_cfg}, "idle_seconds": 300, **(extra or {})}
+    # Guided mode, unless a test says otherwise: most of these checks are of the routine and its hints, which are
+    # guided mode's; free mode (the default for real installs) has its own checks below
+    cfg = {"model": "m", "models": {"m": model_cfg}, "idle_seconds": 300, "guided": True, **(extra or {})}
     json.dump(cfg, open(h + "/_shared/config.json", "w")); return h
 def start(h, aid=None, **extra_env):
     env = {**os.environ, "HOBKIN_HOME": h, "TESTKEY": "test-key", **extra_env}
@@ -480,7 +482,8 @@ try:
     say(d2, "four"); wait_for(d2, "waiting for a request slot (3/min)", 10)
     time.sleep(1)
     check("[rpm] 4th request across two agents waits", "echo: four" not in open(d2 + "/out").read())
-    rate_files = [f for f in os.listdir(h + "/_shared") if f.startswith(".requests-")]
+    rate_files = [f for f in os.listdir(h + "/_shared") if f.startswith(".requests-")
+                  and not f.endswith((".usage", ".lock", ".json", ".blocked"))]     # (its companions: usage, limits)
     check("[rpm] one shared request log, no key in it", len(rate_files) == 1 and "test-key" not in rate_files[0]
           and len(open(h + "/_shared/" + rate_files[0]).read().split()) == 3, rate_files)
     say(d2, "/stop"); p2.wait(10)
@@ -573,7 +576,7 @@ try:
           "frank is waiting for an answer" in json.dumps(last_results(d)), last_results(d))
     check("[who] system prompt names the operator", "Messages that arrive here directly are from frank" in ctx(d)[0]["content"])
     check("[memory] the prompt says memory is a sketch to check", "A sketch of where you were, not the truth" in ctx(d)[0]["content"]
-          and "Your memory is the enemy, and you love beating it" in ctx(d)[0]["content"])
+          and "What you remember is a sketch" in ctx(d)[0]["content"])
     check("[who] out log uses the name", "frank> hello there" in open(d + "/out").read())
     say(d, 'run: echo "Hi frank, working on the tickets now!"'); wait_for(d, "Done. Output was: Hi frank")
     say(d, "run: echo done-marker"); wait_for(d, "Done. Output was: done-marker")
@@ -630,7 +633,8 @@ try:
     before, t0 = served(), time.time()
     say(d1, "ratelimit:4:none please"); wait_for(d1, "echo: ratelimit:4:none please", 40)
     check("[429] no reset given: guesses 15s, one blocked call", served() - before == 1 and time.time() - t0 >= 14
-          and "no reset time given, so guessing: waiting 15s" in open(d1 + "/out").read(), (served() - before, round(time.time() - t0, 1)))
+          and re.search(r"(no reset time given, so guessing|its limits have lasted about \w+): waiting 15s", open(d1 + "/out").read()),
+          (served() - before, round(time.time() - t0, 1)))
     before = served()
     marker = "rate limited by the API; the API said when (retry-after)"
     seen = open(d1 + "/out").read().count(marker)
@@ -900,6 +904,10 @@ try:
           and "sk-secret" not in open(hs + "/_shared/config.json").read(), cfg)
     check("[setup] starts the agent and --chat talks to it", r.returncode == 0 and "s1> echo: hello setup" in r.stdout,
           r.stdout + r.stderr)
+    run("send", "s1", "/guided on")        # the checks on s1 below are of guided mode's routine and live memory
+    for _ in range(50):
+        if json.load(open(hs + "/s1/state.json")).get("guided"): break
+        time.sleep(0.1)
     r = run("chat", "s1", input="/models\n")
     check("[setup] /models lists them in a chat, numbered, > in use, ★ configured", re.search(r"^ +\d+ >★ fake +100k context", r.stdout, re.M), r.stdout)
     r = run("chat", "s1", input="run: echo hidden-out-$((40+2))\n")
@@ -917,9 +925,9 @@ try:
     painted = "\n".join(hb.chat_view(["2026-10-24 10:00:00 agent> **Done.** Fixed `parse()` in tests/a.py, see https://x.io/y.",
                                        "2026-10-24 10:00:01 => (exit code 1; now in ~/w)"], "frank> ", True, {}, True, "s1"))
     check("[chat] colour on a terminal: code and file paths green, bold, links underlined, failures red",
-          "\x1b[32mparse()\x1b[0m" in painted and "\x1b[32mtests/a.py\x1b[0m" in painted and "\x1b[1mDone.\x1b[0m" in painted
+          "\x1b[32;48;5;236mparse()\x1b[0m" in painted and "\x1b[32mtests/a.py\x1b[0m" in painted and "\x1b[1mDone.\x1b[0m" in painted
           and "\x1b[4mhttps://x.io/y\x1b[0m." in painted and "\x1b[31m=> (exit code 1" in painted
-          and "s1>" in painted and "agent>" not in painted, repr(painted))
+          and "● s1" in painted and "agent>" not in painted, repr(painted))
     r = run("chat", "s1", "--full", input="run: echo shown-out-$((40+3))\n")
     check("[chat] --full shows tool calls and their output", "$> echo shown-out-$((40+3))" in r.stdout
           and "    shown-out-43" in r.stdout, r.stdout)
@@ -960,7 +968,8 @@ try:
     painted = hb.chat_view(["2026-10-24 10:00:07 agent> See `a.py`:", "    ```python", "    open('a.py')", "    ```",
                             "    then `b.py`"], "\0", False, {}, True, "s1")
     check("[chat] in colour, code in a fence is left as written; text around it is painted",
-          painted[2] == "open('a.py')" and "\x1b[32mb.py" in painted[4] and "\x1b[32ma.py" in painted[0], painted)
+          painted[4] == "open('a.py')" and "\x1b[32;48;5;236mb.py" in painted[6] and "\x1b[32;48;5;236ma.py" in painted[2]
+          and "● s1" in painted[1], painted)
     helptext = hb.command_help()
     check("[help] /help lists every command, a line each; /help NAME gives one in full; a near miss is named",
           all(c in helptext for c in hb.COMMAND_HELP) and "/hello" not in helptext
@@ -986,10 +995,10 @@ try:
     ctx_s1 = open(hs + "/s1/context.jsonl").read()
     check("[chat] agents are asked to backtick file names and paths", "put file names, paths, commands, ids" in ctx_s1)
     check("[prompt] the default personality tests lightly, asks before any test harness, hands validation over",
-          "**YOLO on testing.**" in ctx_s1 and "Never build a test harness without asking" in ctx_s1
+          "**YOLO on testing.**" in ctx_s1 and "Never build a test harness without" in ctx_s1
           and "**Team up on validation.**" in ctx_s1 and "verify the whole result" not in ctx_s1, ctx_s1[:300])
     check("[prompt] a check handed over goes where it reports, paste-ready; no handoff or checklist files",
-          "Hand it over\\n  where you report" in ctx_s1 and "paste and run as-is" in ctx_s1
+          "hand it over where you report" in ctx_s1 and "paste and run" in ctx_s1
           and "HANDOFF" not in ctx_s1 and "CHECKLIST" not in ctx_s1 and "NOTES.md" not in ctx_s1, ctx_s1[:300])
     # Opening a chat asks the agent to say hello first
     run("send", "s1", "/hello /home/frank/projects/site")
@@ -1568,7 +1577,7 @@ try:
                 for m in (json.load(open(f)).get("models") or {}).values()
                 if m.get("api") == "anthropic" and str(m.get("key_file", "")).startswith(top + "/home/")]   # setup's own
         check("[max_tokens] setup writes max_output_tokens into a new Anthropic-style model entry, where it shows",
-              made and all(m.get("max_output_tokens") == 16000 for m in made), made)
+              made and all(m.get("max_output_tokens") == 32000 for m in made), made)
     finally:
         subprocess.run([sys.executable, top + "/hobkin.py", "send", aid, "/stop"], env=renv)
 
@@ -1631,7 +1640,7 @@ try:
     pf.send_signal(signal.SIGTERM); ps.send_signal(signal.SIGTERM); pf.wait(10); ps.wait(10)
 
     # OpenAI style: max_tokens is sent only when the model's own entry sets max_output_tokens. Anthropic style
-    # always sends it (the API requires it): the entry's, else 16000, capped at what the API says (the fake: 4096).
+    # always sends it (the API requires it): the entry's, else 32000, capped at what the API says (the fake: 4096).
     # A top-level max_output_tokens isn't used, and says so. An Anthropic base_url ending in /v1 has it dropped.
     for api, port, extra, top, want in (("openai", 48702, {}, {}, None), ("openai", 48702, {"max_output_tokens": 3000}, {}, 3000),
                                         ("anthropic", 48701, {}, {}, 4096), ("anthropic", 48701, {"max_output_tokens": 3000}, {}, 3000),
@@ -2201,6 +2210,102 @@ try:
                        capture_output=True, text=True, timeout=30)
     check("[drive] /status says whether it's driving, and why", '"drive": {"on": true' in r.stdout and "the model's config" in r.stdout, r.stdout[-400:])
     p.send_signal(signal.SIGTERM); p.wait(10)
+
+    # --- free mode (the default outside these tests): no rails, room made gently, forks, the guided switch, rate limits
+    mock(48761, 16000); mock(48762, 100000); mock(48764, 100000); mock(48765, 100000)
+    def free_home(name, port=48762, extra=None, model_extra=None):
+        return home(name, {"api": "anthropic", "base_url": f"http://127.0.0.1:{port}", "model": f"fake{port}",
+                           "key_env": "TESTKEY", "max_output_tokens": 200, **(model_extra or {})},
+                    {"guided": False, "field_lore": False, **(extra or {})})
+    ctxt = lambda d: open(d + "/context.jsonl").read()
+    outt = lambda d: open(d + "/out").read()
+    p, a, d = start(free_home("free"))
+    say(d, 'noplan-call: write_file {"path": "x.txt", "content": "hi"}')
+    until(lambda: "Done. Output was" in outt(d) or "echo:" in outt(d))
+    time.sleep(0.5)
+    sp = json.loads(open(d + "/context.jsonl").readline())["content"]
+    check("[free] no routine, no plan-first block, no wrap-up check; the rails are offered in a line",
+          os.path.exists(d + "/work/x.txt") and "Not run: say it out loud" not in ctxt(d) and "wrap-up check" not in ctxt(d)
+          and "The routine for every task" not in sp and "/guided on" in sp and "Hot take first" in sp, ctxt(d)[-500:])
+    say(d, "/guided on"); until(lambda: "guided mode on" in outt(d)); say(d, "hi"); until(lambda: "hi" in ctxt(d)); time.sleep(0.5)
+    sp = json.loads(open(d + "/context.jsonl").readline())["content"]
+    check("[free] /guided on brings the routine (and how to drop it), and lasts", "The routine for every task" in sp
+          and "/guided off" in sp and json.load(open(d + "/state.json")).get("guided") is True)
+    say(d, "/guided off"); until(lambda: "guided mode off" in outt(d))
+    p.send_signal(signal.SIGTERM); p.wait(10)
+    p, a, d = start(free_home("lazy"))
+    say(d, "lazy-goal: 6")
+    for i in range(5):
+        time.sleep(3); say(d, f"go on {i}")
+    until(lambda: "If you'd work better with rails" in ctxt(d), 20)
+    check("[free] signs of struggle bring a one-time offer of guided mode", ctxt(d).count("If you'd work better with rails") == 1)
+    p.send_signal(signal.SIGTERM); p.wait(10)
+    p, a, d = start(free_home("shed", 48761))
+    say(d, "keep this: the vault key is in the hollow oak"); until(lambda: "echo:" in outt(d))
+    for i in range(14):
+        say(d, f"run: seq 1 {1500 + i}")
+        until(lambda: f"{1500 + i}" in outt(d) or "made room" in outt(d), 20); time.sleep(0.3)
+        if "made room" in outt(d):
+            break
+    check("[shed] a full context makes room by shedding old output, the conversation kept word for word",
+          "made room" in outt(d) and "hollow oak" in ctxt(d) and "[output shed to make room" in ctxt(d)
+          and "compacted; note" not in outt(d) and os.listdir(d + "/archive"), outt(d)[-500:])
+    p.send_signal(signal.SIGTERM); p.wait(10)
+    p, a, d = start(free_home("fork"))
+    say(d, 'call: brownie {"task": "try the other approach", "fork": true}')
+    ok = until(lambda: "reports back" in ctxt(d), 60)
+    fdir = next((os.path.join(d, "brownies", x) for x in os.listdir(d + "/brownies") if "brownie" in x), "") if os.path.isdir(d + "/brownies") else ""
+    fc = read_or_empty(fdir + "/context.jsonl")
+    check("[fork] a fork starts from the parent's conversation, works its task, and reports back",
+          ok and "try the other approach" in fc and "you're a fork of" in fc and "its log is" in ctxt(d), outt(d)[-400:])
+    p.send_signal(signal.SIGTERM); p.wait(10)
+    p, a, d = start(free_home("gap")); say(d, "hello"); until(lambda: "echo:" in outt(d))
+    p.send_signal(signal.SIGTERM); p.wait(10)
+    st = json.load(open(d + "/state.json")); st["last_step"] = time.time() - 9 * 3600; json.dump(st, open(d + "/state.json", "w"))
+    p, a, d = start(os.path.dirname(d), a)
+    until(lambda: outt(d).count(" up: ") >= 2, 20); time.sleep(0.5)       # (the restarted one, listening)
+    say(d, "morning!"); until(lambda: "morning" in ctxt(d)); time.sleep(1); say(d, "again"); until(lambda: "again" in ctxt(d)); time.sleep(1)
+    check("[gap] after 8 hours away, the first message says to check open items; once",
+          ctxt(d).count("Before you lean on the open items") == 1, ctxt(d)[-500:])
+    p.send_signal(signal.SIGTERM); p.wait(10)
+    # rate limits: buckets drain one model, then the next; no ping-pong home
+    bucket = {"rate_limit": {"bucket": 30, "refill_per_minute": 60}}
+    hk_ = os.path.join(BASE, "bk"); os.makedirs(hk_ + "/_shared", exist_ok=True)
+    mm = lambda port: {"api": "anthropic", "base_url": f"http://127.0.0.1:{port}", "model": f"fake{port}", "key_env": "TESTKEY",
+                       "max_output_tokens": 200, **bucket}
+    json.dump({"model": "m", "models": {"m": mm(48764), "m2": mm(48765)}, "fallback_models": ["m2"], "field_lore": False},
+              open(hk_ + "/_shared/config.json", "w"))
+    p, a, d = start(hk_)
+    say(d, "ratelimit@48764:15:none first")
+    check("[bucket] a model that runs out switches at once, and says it stays", until(lambda: "Switched to m2" in outt(d), 20)
+          and "stays there until that runs out too" in outt(d), outt(d)[-500:])
+    until(lambda: "echo:" in outt(d)); time.sleep(4); say(d, "second"); until(lambda: outt(d).count("echo:") >= 2)
+    check("[bucket] no switching home while the other has requests", outt(d).count("Switched to") == 1, outt(d)[-500:])
+    time.sleep(3); say(d, "ratelimit@48765:15:none third")
+    check("[bucket] when that one runs out, back to the first, refilled meanwhile",
+          until(lambda: outt(d).count("Switched to") >= 2, 25), outt(d)[-600:])
+    p.send_signal(signal.SIGTERM); p.wait(10)
+    hb.SHARED = os.path.join(BASE, "live"); os.makedirs(hb.SHARED, exist_ok=True)
+    lm = hb.Model("a", {"api": "anthropic", "base_url": "http://x", "model": "m1"})
+    lm.note_live({"anthropic-ratelimit-requests-remaining": "212", "anthropic-ratelimit-requests-limit": "300"})
+    cm = hb.Model("c", {"api": "openai", "base_url": "http://y", "model": "m2", "rate_limit": {"headers": {"remaining": "X-Left"}}})
+    cm.note_live({"X-Left": "7"})
+    check("[limits] the APIs' own rate-limit headers are the level (a custom API's names too)",
+          lm.level() == 212 and lm.capacity() == 300 and cm.level() == 7
+          and hb.Model("n", {"api": "openai", "base_url": "http://z", "model": "m3"}).level() is None)
+    if shutil.which("tmux"):                               # the pane tool, in a tmux session of its own
+        subprocess.run(["tmux", "new-session", "-d", "-s", "hobkin-test-pane", "-x", "200", "-y", "50"])
+        pane = subprocess.run(["tmux", "display", "-p", "-t", "hobkin-test-pane:0.0", "#{pane_id}"], capture_output=True, text=True).stdout.strip()
+        p, a, d = start(free_home("pane"))
+        say(d, 'call: pane {"target": "%s", "command": "echo hi-$((40+2)); ls /nope-xyz"}' % pane)
+        ok = until(lambda: "[exit code 2]" in ctxt(d), 30)
+        seg = ctxt(d)[ctxt(d).rfind("[pane " + pane):]
+        check("[pane] a command typed into a pane comes back as its output and exit code, with what the pane is",
+              ok and "hi-42" in seg and "No such file" in seg and "__HOBKIN_DONE" not in seg.split("[exit code")[0], seg[:300])
+        say(d, 'call: pane {"target": "%9999", "command": "true"}')
+        check("[pane] a pane that isn't there is refused at once", until(lambda: "No pane '%9999'" in ctxt(d), 15))
+        p.send_signal(signal.SIGTERM); p.wait(10)
+        subprocess.run(["tmux", "kill-session", "-t", "hobkin-test-pane"])
     check("no invalid requests at all", "INVALID" not in open(LOG).read(), [l for l in open(LOG) if "INVALID" in l][:3])
 finally:
     for p in procs:
