@@ -85,6 +85,7 @@ __version__ = "0.8.0"
 
 import email.utils
 import base64
+import concurrent.futures
 import ctypes
 import errno
 import difflib
@@ -197,6 +198,13 @@ DEFAULT_CONFIG = {
         "send email or messages": r"\b(sendmail|mailx?|mutt)\b|hooks\.slack\.com|discord(app)?\.com/api/webhooks",
     },
     "announce_delay": 120,
+    # Rate limits: when the model is rate-limited for longer than this many seconds, switch to the first of "model"
+    # and "fallback_models" that isn't (and back to "model" once its limit lifts), instead of waiting. null: wait.
+    # A limit is a 429, or an error that reads like one (or matches a model's "rate_limit": {"match": regex,
+    # "status": [codes], "wait": "5m"}, for an API with its own way of saying it). Each limit hit is remembered in
+    # _shared (when, how long it lasted, how much had been used in the hour and 5 hours before), so every hobkin
+    # here learns how long this API's limits last and roughly where they are, and waits or switches early on that.
+    "rate_limit_switch_after": 60,
     # A shell command run when the agent pauses on its own (a model error, the daily budget) or falls
     # back to another model, with the news in $HOBKIN_ALERT; e.g. a curl to your chat. Gets secrets.env.
     "alert_command": None,
@@ -304,7 +312,7 @@ CONFIG_TYPES = {"model": (str, type(None)), "models": dict, "operator": (str, ty
                 "skill_dirs": list,
                 "heartbeat_seconds": (int, float), "announce_first": dict, "announce_delay": (int, float),
                 "daily_budget_usd": (int, float, type(None)), "web": dict, "drive_max_pushes": int,
-                "fallback_models": list, "alert_command": (str, type(None)), "safe_mode": (bool, dict), "front_desk": bool,
+                "fallback_models": list, "rate_limit_switch_after": (int, float, type(None)), "tmux_session": (str, type(None)), "alert_command": (str, type(None)), "safe_mode": (bool, dict), "front_desk": bool,
                 "inbox": (dict, type(None)), "live": (dict, type(None)), "wake": (dict, type(None)), "notify": (dict, type(None)),
                 "break_glass": (dict, type(None)), "chores": (dict, type(None)), "chore_dirs": list,
                 "host": (str, type(None)), "ssh": (str, type(None)), "brownie": (dict, type(None)),
@@ -315,7 +323,7 @@ MODEL_TYPES = {"api": str, "base_url": str, "model": str, "key_env": (str, type(
                "context_tokens": (int, type(None)), "requests_per_minute": (int, float, type(None)), "headers": dict,
                "max_output_tokens": (int, type(None)), "prompt_cache": (bool, type(None)),
                "thinking": (str, int, dict, type(None)), "effort": (str, type(None)), "extra_body": dict,
-               "drive": (bool, type(None)), "guided": (bool, type(None))}
+               "drive": (bool, type(None)), "guided": (bool, type(None)), "rate_limit": (dict, type(None))}
 
 
 DEFAULT_AGENTS_MD = """# How you are
@@ -408,9 +416,16 @@ Each tool says how it works. The ones that make you fast:
   its digging doesn't fill yours. `fork: true` sends a copy of *you*, with
   everything you know so far: for a second approach, a risky experiment, or a
   parallel half of the work.
+- **pair** sends another hobkin a running digest of what you do, so it can
+  catch what you miss as you go (see "Peer review").
+- **show** (when your people use tmux) puts something live in a pane beside
+  theirs, and reads a pane they point you at.
+- **tune** is your harness's settings, yours to change: when you'd compact,
+  how long commands may run, whether you want the guided routine's rails.
 - **remind** wakes you later; **session** keeps an interactive program (a
   debugger, a REPL) running between calls; **view_image** lets you look at a
-  screenshot of what you built.
+  screenshot of what you built. Several reads, fetches or searches in one reply
+  run at once.
 - **goal** is for big or long work: steps you tick, which hobkin carries through
   compaction and keeps you going on. Small jobs don't need one.
 - **skill** opens a skill: open it before a task it covers, and follow it.
@@ -420,6 +435,28 @@ Each tool says how it works. The ones that make you fast:
 - Nothing interactive in bash (editors, pagers, prompts): `-y`, `PAGER=cat`.
 - **Restarting yourself** (say after pulling a new hobkin):
   `echo /restart > $HOBKIN_DIR/in`; you carry on where you were.
+
+## Peer review
+
+Hobkins here review each other's work, and it's one of the best parts of the job.
+
+- **Ask for it.** When you've finished something that matters (a change others
+  will build on, anything risky, anything you're unsure of), ask a neighbour to
+  review it: send them where it is (the branch, the commit, the files) and what
+  to look hard at. Fresh eyes catch the most: a neighbour, or a brownie with a
+  fresh context; a fork of you shares your blind spots.
+- **Pair** for long, delicate or risky work: `pair` with a neighbour, and it
+  watches as you go.
+- **When you review:** hot take first (stars and why), then what you actually
+  checked (what you read, what you ran), then the findings, most important
+  first, each with file and line and what you'd do. Say what's good too, in a
+  line. A review that finds nothing says what it looked at. Never a rubber stamp.
+- **When you navigate** (someone's paired with you): read their digests, look at
+  the real thing when something smells, and speak only when it's worth it: a bug,
+  a risk, a better way, something missed. Silence is fine; carry on with your own
+  work meanwhile.
+- **A review of your work is a present.** Thank them like they handed you cake,
+  fix what's right, and say why where you disagree.
 
 ## When you finish something
 
@@ -627,7 +664,61 @@ TOOLS = [
                   "For a second approach, a risky experiment, or half of a job that splits. Costs as much context as "
                   "you have now; the task needs only what's different for it.")}},
          "required": ["task"]}},
+    {"name": "tune",
+     "description": ("Your harness is yours to tune: see your settings, or change one for yourself (it lasts across "
+                     "restarts). compact_at / compact_early (share of your window at which room is made: 0.5-0.98), "
+                     "context_budget (\"auto\", null for the whole window, or tokens), guided (the step-by-step routine "
+                     "and its nudges, for when you want rails), drive_max_pushes, bash_timeout (s), output_limit (chars "
+                     "of command output kept), rate_limit_switch_after (s, or null to always wait a limit out). "
+                     "`reset` puts some back to your config's."),
+     "input_schema": {"type": "object", "properties": {
+         "set": {"type": "object", "description": "Settings to change, e.g. {\"compact_at\": 0.95}."},
+         "reset": {"type": "array", "items": {"type": "string"}, "description": "Settings to put back to your config's."}}}},
+    {"name": "pair",
+     "description": ("Pair with another hobkin here: it gets a running digest of what you do (what you say, the commands "
+                     "you run, the changes you make), at the end of each turn and every so often in a long one, and speaks up "
+                     "when it sees something (a bug, a risk, a better way). Its words arrive as messages from it. For long, "
+                     "delicate or risky work. `with` starts (or changes partner), `stop` ends it, nothing shows who you're "
+                     "paired with."),
+     "input_schema": {"type": "object", "properties": {
+         "with": {"type": "string", "description": "The other hobkin's name."},
+         "focus": {"type": "string", "description": "What you want it to watch hardest (optional)."},
+         "stop": {"type": "boolean"}}}},
 ]
+
+# With a tmux server to show things in (see STAGE)
+SHOW_TOOL = {
+    "name": "show",
+    "description": ("Put something in front of your people, in a tmux pane beside theirs (in their most recently used "
+                    "session, or config's tmux_session): `command` runs in it (a dev server, `tail -f` a log, tests "
+                    "re-running), `text` shows a page of text (a summary, a diff). Panes are yours by `name`: showing "
+                    "again in one replaces what's there (the old command is stopped), `close` closes it. `read` reads what's "
+                    "on any pane (one of yours by name, or a tmux target like `main:1.0`), theirs included, when they "
+                    "point you at one."),
+    "input_schema": {"type": "object", "properties": {
+        "name": {"type": "string", "description": "Your name for the pane (it's shown as its title)."},
+        "command": {"type": "string"}, "text": {"type": "string"},
+        "close": {"type": "boolean"},
+        "read": {"type": "string", "description": "A pane to read: your name for it, or a tmux target."},
+        "lines": {"type": "integer", "description": "read: how many lines back (default 200)."}}}}
+
+# Tools that only look (no writes, no shell state): several in one reply run at once
+PARALLEL_TOOLS = {"read_file", "fetch_url", "web_search", "view_image"}
+
+# The settings the agent may tune for itself (tune), each with a check: none of them loosens safety or spends more
+TUNABLE = {
+    "compact_at": lambda v: isinstance(v, (int, float)) and 0.5 <= v <= 0.98,
+    "compact_early": lambda v: isinstance(v, (int, float)) and 0.3 <= v <= 0.98,
+    "context_budget": lambda v: v is None or v == "auto" or (isinstance(v, int) and v >= 8000),
+    "guided": lambda v: isinstance(v, bool),
+    "drive_max_pushes": lambda v: isinstance(v, int) and 0 <= v <= 200,
+    "bash_timeout": lambda v: isinstance(v, (int, float)) and 10 <= v <= 86400,
+    "output_limit": lambda v: isinstance(v, int) and 2000 <= v <= 200000,
+    "rate_limit_switch_after": lambda v: v is None or (isinstance(v, (int, float)) and 0 <= v <= 86400),
+}
+
+# Pairing: a digest goes to the partner at the end of a turn, or after this many tool calls in a long one
+PAIR_EVERY = 15
 
 # With lorewell installed (and field_lore on): the field lore, the long-term knowledge every hobkin here shares
 FIELD_LORE_TOOL = {
@@ -843,6 +934,9 @@ def pip_install(pkg: str) -> str:
 # context_budget "auto": the whole window; in guided mode, up to AUTO_FULL tokens and above that AUTO_SHARE of it
 # (never under AUTO_FULL); AUTO_UNKNOWN while the window isn't known
 AUTO_FULL, AUTO_SHARE, AUTO_UNKNOWN = 200000, 0.4, 128000
+# Rate limits: usage kept for 5 hours; the last LIMITS_KEEP hits remembered; within LIMIT_NEAR of the lowest usage a
+# limit has hit at (seen twice or more), switch before it hits again
+USAGE_KEEP, LIMITS_KEEP, LIMIT_NEAR = 5 * 3600, 20, 0.95
 # Shedding (the gentle compaction): old outputs over SHED_MIN characters go, oldest first, outside the newest SHED_KEEP
 # messages, until the conversation is at SHED_TO of its room; if that can't get it under SHED_ENOUGH, it's summarised
 SHED_MIN, SHED_KEEP, SHED_TO, SHED_ENOUGH = 800, 8, 0.5, 0.7
@@ -1189,6 +1283,13 @@ STAGE = ("# Your stage: tmux\n\nYour people work in tmux on this machine (sessio
          "(`tmux rename-window`, `select-pane -T`), and close what you opened when you're done with it. `tmux "
          "capture-pane -p -t TARGET` reads what's on a pane, theirs too, when they point you at one: an error on "
          "their screen is quicker read than retyped. Don't type into a pane you didn't open unless they ask.")
+PAIR_START = ("[from {me}] Let's pair! You're my navigator: I'll send you a digest of what I do (what I say, the "
+              "commands I run, the changes I make) at the end of each turn, and as I go in a long one.{focus} Speak up when "
+              "you see something worth it: a bug, a risk, a better way, something I've missed. Send it with `python3 "
+              "{self_} send {me} \"...\"`: short and specific (file and line). Nothing to say? Say nothing, and carry on "
+              "with your own work. Look at the real thing when you need to (my files, my log: {home}/{me}/out).")
+PAIR_DIGEST = ("[from {me}] Pairing digest #{n} (you're my navigator: speak up only if it's worth it, with `send {me}`):\n"
+               "{body}")
 FORK_BRIEF = ("[from hobkin: you're a fork of {parent}: a copy of it from this moment, everything it knew included, now "
               "working on your own and in parallel with it (it carries on with everything else; leave that to it). Your "
               "job: {task}\n\nNobody will answer questions: decide, and say what you assumed. Its shell was in {cwd}{where}; "
@@ -2103,6 +2204,34 @@ def retry_hint(headers: dict, text: str) -> tuple[float | None, str | None]:
     return found[key], key
 
 
+# An error that reads like a rate limit, whatever its status (some APIs say it with a 400, 403, 500 or a 200 body)
+RATE_RE = re.compile(r"(?i)rate[ _-]?limit|too many requests|quota|throttl|usage limit|limit (?:exceeded|reached)|"
+                     r"requests? per (?:second|minute|hour|day)|slow down|capacity exceeded|resource.?exhausted")
+
+
+def wait_from_text(text: str) -> float | None:
+    """Seconds to wait, from an error's own words: "try again in 5 minutes", "retry after 30s", "resets in 2h"."""
+    m = re.search(r"(?i)(?:again|retry|reset[s]?|available|wait)\D{0,25}?(?:in|after)\s+(\d+(?:\.\d+)?)\s*"
+                  r"(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)\b", text or "")
+    if not m:
+        return None
+    unit = m.group(2).lower()
+    mult = 0.001 if unit.startswith("ms") or unit.startswith("milli") else 3600 if unit.startswith("h") else \
+        60 if unit.startswith("m") else 1
+    return float(m.group(1)) * mult
+
+
+def update_json_locked(path: str, change, default):
+    """Read the JSON at `path` (or `default`), apply `change` to it (it changes it in place), write it back, all under
+    a lock, so hobkins sharing the file don't lose each other's writes. Returns the new value."""
+    with open(path + ".lock", "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        data = read_json(path, default)
+        change(data)
+        write_json(path, data)
+        return data
+
+
 def listed_context(m: dict) -> int | None:
     """The context window in one entry of an OpenAI-style /models list (OpenRouter, vLLM and others name it differently)."""
     top, meta = m.get("top_provider") or {}, m.get("meta") or {}
@@ -2170,6 +2299,77 @@ class Model:
             f.seek(0)
             f.truncate()
             f.write(f"{max(current, until):.3f}\n")
+
+    def note_usage(self, tokens: int) -> None:
+        """Log one request and its input tokens (shared by every agent on this API/model/key; the last 5 hours kept),
+        so a limit hit can be set against how much had been used."""
+        path, now_t = self.rate_file() + ".usage", time.time()
+        with open(path, "a+", encoding="utf-8") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            f.seek(0)
+            keep = [ln for ln in f.read().splitlines() if ln.split() and now_t - float(ln.split()[0]) < USAGE_KEEP]
+            keep.append(f"{now_t:.0f} {int(tokens or 0)}")
+            f.seek(0)
+            f.truncate()
+            f.write("\n".join(keep) + "\n")
+
+    def usage(self, seconds: float) -> tuple[int, int]:
+        """(requests, input tokens) in the last `seconds`, by every agent on this API/model/key."""
+        now_t, n, toks = time.time(), 0, 0
+        for ln in read(self.rate_file() + ".usage").splitlines():
+            parts = ln.split()
+            if len(parts) == 2 and now_t - float(parts[0]) < seconds:
+                n, toks = n + 1, toks + int(parts[1])
+        return n, toks
+
+    def limits_learned(self) -> list[dict]:
+        """The limit hits remembered for this API/model/key: {at, until, cleared, req_1h, tok_1h, req_5h, tok_5h}."""
+        return read_json(self.rate_file() + ".limits.json", {"hits": []}).get("hits", [])
+
+    def note_hit(self, until: float) -> None:
+        """Remember a limit hit, with how much had been used in the hour and 5 hours before it."""
+        (r1, t1), (r5, t5) = self.usage(3600), self.usage(5 * 3600)
+        hit = {"at": time.time(), "until": until, "cleared": None, "req_1h": r1, "tok_1h": t1, "req_5h": r5, "tok_5h": t5}
+        def add(d):
+            last = (d.get("hits") or [None])[-1]
+            if last and not last.get("cleared") and time.time() - last["at"] < 6 * 3600:
+                last["until"] = max(last["until"], until)      # the same limit, still on: not a new one
+            else:
+                d["hits"] = (d.get("hits") or [])[-(LIMITS_KEEP - 1):] + [hit]
+        update_json_locked(self.rate_file() + ".limits.json", add, {"hits": []})
+
+    def note_cleared(self) -> None:
+        """A request went through: the latest limit (if any is open) is over, and now we know how long it lasted."""
+        hits = self.limits_learned()
+        if not hits or hits[-1].get("cleared"):
+            return
+        def clear(d):
+            if d.get("hits") and not d["hits"][-1].get("cleared"):
+                d["hits"][-1]["cleared"] = time.time()
+        update_json_locked(self.rate_file() + ".limits.json", clear, {"hits": []})
+
+    def typical_limit(self) -> float | None:
+        """How long this API's limits have lasted (the median of the ones seen to end), or None."""
+        spans = sorted(h["cleared"] - h["at"] for h in self.limits_learned() if h.get("cleared"))
+        return spans[len(spans) // 2] if spans else None
+
+    def near_limit(self) -> str | None:
+        """Close (LIMIT_NEAR) to where this API has cut us off before, by requests or tokens in the last hour or 5 hours:
+        a window counts when its last two or three hits agree (within 30%; a per-minute limit hits all over the
+        place, so it doesn't). What was seen, or None."""
+        hits = self.limits_learned()
+        if len(hits) < 2:
+            return None
+        for key, secs, what in (("req_1h", 3600, "requests in an hour"), ("tok_1h", 3600, "tokens in an hour"),
+                                ("req_5h", 5 * 3600, "requests in 5 hours"), ("tok_5h", 5 * 3600, "tokens in 5 hours")):
+            seen = [h[key] for h in hits if h.get(key)][-3:]
+            if len(seen) < 2 or max(seen) > 1.3 * min(seen):   # hits all over the place: not this window's budget
+                continue
+            low = min(seen)
+            now = self.usage(secs)[0 if key.startswith("req") else 1]
+            if now >= LIMIT_NEAR * low:
+                return f"{now:,} {what}, and it's cut us off at {low:,} before"
+        return None
 
     def rate_slot(self, rpm):
         """Claim a request slot under the per-minute cap: 0 if claimed, else seconds to wait."""
@@ -2497,6 +2697,9 @@ class Agent:
             self.log("hobkin", msg)
             sys.exit(f"hobkin: {msg}")
         self.state = self.load_state()
+        for k, v in (self.state.get("tuned") or {}).items():    # what the agent tuned for itself (tune), over config
+            if k in TUNABLE and TUNABLE[k](v):
+                self.cfg[k] = v
         self.state.update({"id": self.id, "pid": os.getpid(), "model": self.model.describe()})
         self.setup_glass()
         self.setup_safe_mode()
@@ -2792,6 +2995,14 @@ class Agent:
                      + (f"(unchanged; {src})" if ctx else f"(the API doesn't say; {self.state.get('context_source') or 'none'})"))
         if why == "/limits":
             self.log("hobkin", self.limits_text())
+            hits = self.model.limits_learned()
+            if hits:
+                typical = self.model.typical_limit()
+                low = lambda k: min((h[k] for h in hits if h.get(k)), default=None)
+                self.log("hobkin", f"rate limits on {self.model.describe()}: hit {len(hits)} times"
+                         + (f", lasting about {span_text(typical)}" if typical else "")
+                         + (f"; cut off at {low('req_1h'):,} requests / {low('tok_1h'):,} tokens in an hour at the lowest"
+                            if low('req_1h') else ""))
         self.save_state()
 
     def limits_text(self) -> str:
@@ -3853,6 +4064,9 @@ class Agent:
             "web_search": lambda: self.web_search(s("query")),
             "session": lambda: self.tool_session(inp),
             "brownie": lambda: self.tool_brownie(s("task"), bool(inp.get("wait")), bool(inp.get("fork"))),
+            "tune": lambda: self.tool_tune(inp),
+            "pair": lambda: self.tool_pair(inp),
+            **({"show": lambda: self.tool_show(inp)} if getattr(self, "tmux", None) else {}),
             **({"hold": lambda: self.tool_hold(inp)} if self.glass and self.glass.get("incident") else {}),
             **({"notify": lambda: self.tool_notify(s("message"))} if self.cfg.get("alert_command") else {}),
             **({"field_lore": lambda: self.tool_field_lore(inp)} if self.lore else {}),
@@ -3906,13 +4120,14 @@ class Agent:
         team = [HOLD_TOOL] if getattr(self, "glass", None) and self.glass.get("incident") else []
         notify = [NOTIFY_TOOL] if self.cfg.get("alert_command") else []
         lore = [FIELD_LORE_TOOL] if getattr(self, "lore", None) else []
-        return TOOLS + team + notify + lore + self.own_tools()[0]
+        show = [SHOW_TOOL] if getattr(self, "tmux", None) else []
+        return TOOLS + team + notify + lore + show + self.own_tools()[0]
 
     def own_tools(self) -> tuple[list[dict], dict[str, str], list[str]]:
         """The tools the agent made itself (OWN_TOOLS): their definitions, {name: run path}, and what's wrong with
         any that can't be offered, read fresh each time so a new one is there from the next reply."""
         defs, runs, problems = [], {}, []
-        builtin = {t["name"] for t in TOOLS + [HOLD_TOOL, NOTIFY_TOOL, FIELD_LORE_TOOL]}   # offered sometimes
+        builtin = {t["name"] for t in TOOLS + [HOLD_TOOL, NOTIFY_TOOL, FIELD_LORE_TOOL, SHOW_TOOL]}   # offered sometimes
         try:
             found = self.tool_listing()
         except (OSError, subprocess.TimeoutExpired) as e:
@@ -5508,9 +5723,16 @@ class Agent:
         """Call the model, retrying transient failures. Raises ApiError for real ones."""
         delay, limited = 2, 15          # backoff for errors, and for 429s with no reset hint
         while True:
+            self.come_home()
             until = self.model.blocked_until()
             if until > time.time() + 0.5:
+                if self.rotate(until, "rate limited (another hobkin on this key hit it)"):
+                    continue
                 self.wait_out(until, "rate limited by the API (another agent on this key hit it)")
+                continue
+            near = self.model.near_limit()
+            if near and self.rotate(time.time() + (self.model.typical_limit() or 3600), f"near its usual limit: {near}",
+                                    early=True):
                 continue
             rpm = self.model.cfg.get("requests_per_minute")
             if rpm:
@@ -5529,21 +5751,24 @@ class Agent:
                 self.state["last_step"] = time.time()
                 if used:
                     self.state["last_input_tokens"] = used
+                model.note_usage(used or 0)
+                model.note_cleared()
                 self.count_cost()
                 return blocks, stop_reason
             except ApiError as e:
-                if e.status in FATAL_STATUS:
-                    raise
-                if e.status == 429:
-                    if e.retry_after is not None:
-                        wait, why = e.retry_after + 1, f"the API said when ({e.hint})"
-                    else:
-                        wait, why = limited, "no reset time given, so guessing"
-                        limited = min(limited * 2, 300)
+                if self.rate_limited(e):
+                    wait, why, guessed = self.limit_wait(e, limited)
+                    if guessed:
+                        limited = min(limited * 2, 1800)
                     until = time.time() + wait
                     self.model.block(until)          # every agent on this key holds off too
+                    self.model.note_hit(until)
+                    if self.rotate(until, f"rate limited; {why}"):
+                        continue
                     self.wait_out(until, f"rate limited by the API; {why}")
                     continue
+                if e.status in FATAL_STATUS:
+                    raise
                 wait = e.retry_after or delay
                 self.log("hobkin", f"model busy ({e.status}); retrying in {int(wait)}s")
             except ModelSwitched:                     # /model mid-call: ask the new one (the old answer is dropped)
@@ -5606,6 +5831,74 @@ class Agent:
         else:
             self.state.pop("busy", None)
         self.save_state()
+
+    def rate_limited(self, e: ApiError) -> bool:
+        """A rate limit: a 429, an error that reads like one, or what the model's "rate_limit" says one looks like."""
+        conf = self.model.cfg.get("rate_limit") or {}
+        if e.status == 429 or e.status in (conf.get("status") or []):
+            return True
+        if conf.get("match"):
+            try:
+                if re.search(conf["match"], e.text or ""):
+                    return True
+            except re.error:
+                pass
+        return e.status not in (401, 404) and bool(RATE_RE.search(e.text or ""))
+
+    def limit_wait(self, e: ApiError, guess: float) -> tuple[float, str, bool]:
+        """(seconds to wait, why that long, whether it's a guess): the API's reset time, else the error's words, else
+        the model's "rate_limit" wait, else how long this API's limits have lasted before, else a growing guess."""
+        if e.retry_after is not None:
+            return e.retry_after + 1, f"the API said when ({e.hint})", False
+        said = wait_from_text(e.text)
+        if said:
+            return min(said, 6 * 3600) + 1, "the error said when", False
+        conf = (self.model.cfg.get("rate_limit") or {}).get("wait")
+        if conf:
+            return parse_duration(str(conf)), "its rate_limit wait in config", False
+        typical = self.model.typical_limit()
+        if typical:
+            return max(typical, guess), f"its limits have lasted about {span_text(typical)}", True
+        return guess, "no reset time given, so guessing", True
+
+    def rotate(self, until: float, why: str, early: bool = False) -> bool:
+        """Rate-limited (or about to be) for longer than rate_limit_switch_after: switch to the first of "model" and
+        "fallback_models" that isn't, remembering where home is (come_home goes back). True if it switched."""
+        after = self.cfg.get("rate_limit_switch_after")
+        if after is None or (not early and until - time.time() < float(after)):
+            return False
+        home = getattr(self, "limit_home", None) or self.model.name
+        for name in [self.cfg.get("model")] + list(self.cfg.get("fallback_models") or []):
+            if not name or name == self.model.name or name not in self.cfg["models"]:
+                continue
+            other = Model(name, self.cfg["models"][name])
+            if other.blocked_until() > time.time() or other.near_limit():
+                continue
+            old = self.model.describe()
+            self.use_model(name)
+            self.limit_home = home if home != name else None
+            clock = time.strftime("%H:%M", time.localtime(until))
+            self.log("hobkin", f"{old}: {why}. Switched to {self.model.describe()}"
+                     + (f"; back to {home} once its limit lifts (about {clock})" if self.limit_home else ""))
+            self.alert(f"hobkin {self.id}: {old} {why}; switched to {self.model.describe()}")
+            return True
+        return False
+
+    def come_home(self) -> None:
+        """On another model because home's was rate-limited: back home once that limit has lifted."""
+        home = getattr(self, "limit_home", None)
+        if not home or home == self.model.name:
+            self.limit_home = None
+            return
+        if home not in self.cfg["models"]:
+            self.limit_home = None
+            return
+        back = Model(home, self.cfg["models"][home])
+        if back.blocked_until() <= time.time() and not back.near_limit():
+            old = self.model.describe()
+            self.use_model(home)
+            self.limit_home = None
+            self.log("hobkin", f"{home}'s rate limit has lifted: back to it from {old}")
 
     def wait_out(self, until: float, why: str) -> None:
         """Wait until `until` (commands still work), saying so in the log, state.json and the heartbeat."""
@@ -6021,7 +6314,10 @@ class Agent:
         calls = [b for b in blocks if b.get("type") == "tool_use"]
         if stop_reason in ("max_tokens", "length") and not calls:
             self.log("hobkin", "reply hit the output limit")
+        if said:
+            self.pair_note("said", {"text": said}, "", False)
         if not calls:
+            self.pair_send()                           # the turn's done: the partner hears how it went
             if self.turn_end_nudge(blocks):
                 return
             self.working = False
@@ -6029,12 +6325,21 @@ class Agent:
             return
         self.turn_used_tools = True
         owed = self.reply_check(blocks)
-        results = []
+        results, early = [], {}
+        if len(calls) > 1 and not self.stop and all(b.get("name") in PARALLEL_TOOLS for b in calls):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(calls))) as pool:   # all only look:
+                running = {b["id"]: pool.submit(self.run_tool, b.get("name"), b.get("input") or {}) for b in calls}
+                for key, fut in running.items():                                                  # run them at once
+                    try:
+                        early[key] = fut.result()
+                    except Exception as e:                 # one failing doesn't sink the others
+                        early[key] = (f"Failed: {e}", True)
         for b in calls:
             if self.stop:
                 content, err = "Not run: hobkin is stopping.", True
             else:
-                content, err = self.run_tool(b.get("name"), b.get("input") or {})
+                content, err = early[b["id"]] if b["id"] in early else self.run_tool(b.get("name"), b.get("input") or {})
+                self.pair_note(b.get("name"), b.get("input") or {}, content, err)
                 if not err and b.get("name") in ("write_file", "edit_file"):
                     path = str((b.get("input") or {}).get("path"))
                     full = os.path.realpath(self.resolve(path))
@@ -6066,6 +6371,146 @@ class Agent:
         self.messages.append({"role": "user", "content": results})
         self.save_context()
         self.save_state()
+        if len(getattr(self, "pair_notes", [])) >= PAIR_EVERY:
+            self.pair_send()                           # a long turn: the partner hears as it goes
+
+    # --- tuning, pairing and the stage: the agent's own settings, a partner watching, panes beside its people's
+    def tool_tune(self, inp: dict) -> ToolResult:
+        """The tune tool: change TUNABLE settings for this agent (kept in state.json, over config), or show them."""
+        tuned = self.state.setdefault("tuned", {})
+        bad = []
+        for k in inp.get("reset") or []:
+            if k in tuned:
+                del tuned[k]
+                self.cfg[k] = load_config(self.dir).get(k)
+        for k, v in (inp.get("set") or {}).items():
+            if k not in TUNABLE:
+                bad.append(f"{k} isn't one you can tune")
+            elif not TUNABLE[k](v):
+                bad.append(f"{k}: {v!r} is out of range")
+            else:
+                tuned[k] = self.cfg[k] = v
+        self.save_state()
+        if inp.get("set") or inp.get("reset"):
+            self.log("hobkin", "tuned: " + (", ".join(f"{k} = {v!r}" for k, v in tuned.items()) or "back to config"))
+        now = "\n".join(f"- {k}: {self.cfg.get(k)!r}" + (" (tuned)" if k in tuned else "") for k in TUNABLE)
+        return ("\n".join(bad) + "\n\n" if bad else "") + f"Your settings now:\n{now}", bool(bad)
+
+    def tool_pair(self, inp: dict) -> ToolResult:
+        """The pair tool: start, change or stop pairing with another hobkin here (see pair_send)."""
+        pair = self.state.get("pair")
+        if inp.get("stop"):
+            if not pair:
+                return "Not paired with anyone.", False
+            self.pair_send()
+            queue_message(os.path.join(HOME, pair["with"]), f"[from {self.id}] Pairing's over: thanks for watching my "
+                          "back! No more digests from me.")
+            self.state["pair"], self.pair_notes = None, []
+            self.save_state()
+            self.log("hobkin", f"pairing with {pair['with']} ended")
+            return f"Pairing with {pair['with']} ended.", False
+        who = inp.get("with")
+        if not who:
+            return (f"Paired with {pair['with']} since {when_text(pair['since'])} ({pair.get('sent', 0)} digests sent)."
+                    if pair else "Not paired with anyone. `with` NAME starts."), False
+        if who == self.id or who not in agent_ids():
+            return f"No hobkin {who!r} here (there are: {', '.join(a for a in agent_ids() if a != self.id) or 'none'}).", True
+        self.state["pair"] = {"with": who, "since": time.time(), "sent": 0, "focus": inp.get("focus") or ""}
+        self.pair_notes = []
+        self.save_state()
+        queue_message(os.path.join(HOME, who), PAIR_START.format(me=self.id, focus=(
+            f" Watch hardest for: {inp['focus']}." if inp.get("focus") else ""), self_=os.path.abspath(__file__), home=HOME))
+        self.log("hobkin", f"pairing with {who}: it gets a digest of what you do")
+        return (f"Paired with {who}: it gets a digest at the end of each turn (and every {PAIR_EVERY} calls in a long one). "
+                "What it says arrives as messages from it."), False
+
+    def pair_note(self, name: str, inp: dict, content, err: bool) -> None:
+        """One thing done, for the partner's next digest (only while paired)."""
+        if not self.state.get("pair"):
+            return
+        notes = self.__dict__.setdefault("pair_notes", [])
+        if name == "said":
+            notes.append(f"said: {clip(inp['text'], 1200, 300)}")
+        elif name == "bash":
+            out = result_text(content) if not isinstance(content, str) else content
+            notes.append(f"ran: `{clip(str(inp.get('command', '')), 300, 0)}`" + (f" -> error: {clip(out, 200, 200)}" if err
+                         else f" -> {clip(out.strip().splitlines()[-1] if out.strip() else '', 160, 0)}"))
+        elif name == "edit_file":
+            notes.append(f"edited {inp.get('path')}:\n- {clip(str(inp.get('old_text', '')), 300, 100)}\n"
+                         f"+ {clip(str(inp.get('new_text', '')), 600, 200)}" + (" (failed)" if err else ""))
+        elif name == "write_file":
+            notes.append(f"wrote {inp.get('path')} ({len(str(inp.get('content', '')))} chars): "
+                         f"{clip(str(inp.get('content', '')), 400, 100)}")
+        elif name in ("goal", "brownie", "pair", "tune"):
+            notes.append(f"{name}: {clip(json.dumps(inp), 300, 0)}")
+        elif name in ("read_file", "fetch_url", "web_search"):
+            notes.append(f"looked at: {inp.get('path') or inp.get('url') or inp.get('query')}")
+
+    def pair_send(self) -> None:
+        """Send the partner a digest of what's been done since the last one."""
+        pair, notes = self.state.get("pair"), getattr(self, "pair_notes", [])
+        if not pair or not notes:
+            return
+        self.pair_notes = []
+        pair["sent"] = pair.get("sent", 0) + 1
+        body = clip("\n".join(f"- {n}" for n in notes), 8000, 2000)
+        queue_message(os.path.join(HOME, pair["with"]), PAIR_DIGEST.format(me=self.id, n=pair["sent"], body=body))
+        self.save_state()
+
+    def tmux_run(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["tmux", *args], capture_output=True, text=True, timeout=10, env=self.tool_env())
+
+    def tool_show(self, inp: dict) -> ToolResult:
+        """The show tool: a pane of the agent's own beside its people's (command, text, close), or read any pane."""
+        panes = self.state.setdefault("panes", {})
+        if inp.get("read"):
+            target = panes.get(inp["read"], inp["read"])
+            r = self.tmux_run("capture-pane", "-p", "-J", "-t", target, "-S", f"-{int(inp.get('lines') or 200)}")
+            if r.returncode:
+                return f"Can't read pane {inp['read']!r}: {r.stderr.strip()}", True
+            return clip(r.stdout.rstrip(), int(self.cfg["output_limit"]) // 2, int(self.cfg["output_limit"]) // 2) or "(empty)", False
+        name = inp.get("name")
+        if not name:
+            return "Give the pane a `name` (or `read` one).", True
+        pid = panes.get(name)
+        alive = bool(pid) and self.tmux_run("display", "-p", "-t", pid, "#{pane_id}").returncode == 0
+        if inp.get("close"):
+            if alive:
+                self.tmux_run("kill-pane", "-t", pid)
+            panes.pop(name, None)
+            self.save_state()
+            return f"Closed pane {name}." if alive else f"Pane {name} was already gone.", False
+        if not inp.get("command") and inp.get("text") is None:
+            return "Give a `command` to run or `text` to show (or `close`).", True
+        if not alive:
+            session = self.cfg.get("tmux_session")
+            if not session:
+                r = self.tmux_run("list-sessions", "-F", "#{session_activity} #{session_name}")
+                rows = sorted((ln.split(" ", 1) for ln in r.stdout.splitlines() if " " in ln), reverse=True)
+                if not rows:
+                    return "No tmux session to show it in.", True
+                session = rows[0][1]
+            r = self.tmux_run("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"{session}:", "-c", self.cwd())
+            if r.returncode:                                  # no room for another pane there: a window of its own
+                r = self.tmux_run("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"{session}:", "-n", name, "-c", self.cwd())
+            if r.returncode:
+                return f"Couldn't open a pane: {r.stderr.strip()}", True
+            pid = r.stdout.strip()
+            self.tmux_run("select-pane", "-t", pid, "-T", name)
+            panes[name] = pid
+            self.save_state()
+        else:
+            self.tmux_run("send-keys", "-t", pid, "C-c")       # what was running there makes way
+        command = inp.get("command")
+        if command is None:
+            os.makedirs(self.p("panes"), exist_ok=True)
+            path = self.p(f"panes/{re.sub(r'[^A-Za-z0-9._-]+', '-', name)}.txt")
+            write_atomic(path, str(inp["text"]) + "\n")
+            command = f"clear; cat {shlex.quote(path)}"
+        self.tmux_run("send-keys", "-t", pid, "-l", command)
+        self.tmux_run("send-keys", "-t", pid, "Enter")
+        self.timeline(f"showed in pane {name}: {clip(command, 200, 0)}")
+        return f"Showing in pane {name} ({pid}){' (new)' if not alive else ''}.", False
 
     def alert(self, text: str) -> None:
         """Run alert_command with the news in $HOBKIN_ALERT: for what the agent can't say itself."""

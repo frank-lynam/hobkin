@@ -352,13 +352,32 @@ are; if it's left out and there's only one model, that one is used.
   `_shared/` (holding a hash of the key, never the key). An agent at the cap
   waits, and still answers commands such as `/stop` while it does.
 
-**When the provider rate-limits anyway (HTTP 429):**
+**When the provider rate-limits anyway:**
+- **It knows one when it sees one.** A 429, or an error of any status that reads
+  like a limit ("rate limit", "quota", "throttled", "usage limit", "too many
+  requests", "resource exhausted"). An API with its own way of saying it gets a
+  `"rate_limit"` on its model's entry: `{"match": "a regex on the error text",
+  "status": [400, 503], "wait": "5m"}` (any of them; `wait` for when it never says
+  how long).
+- **It switches rather than waits.** Limited for longer than
+  `rate_limit_switch_after` (60 seconds; `null` always waits), it switches to the
+  first of `model` and `fallback_models` that isn't limited itself, and says so in
+  the log and through `alert_command`. When home's limit lifts, it goes back. With
+  nowhere to go, it waits, as below.
+- **It learns the limits.** Every request is counted (with its input tokens) in
+  `_shared/`, by every hobkin on the same API, model and key, for 5 hours. Each
+  limit hit is remembered with when it ended and how much had been used in the
+  hour and 5 hours before. From that it knows how long this API's limits last (and
+  waits that long when the API won't say), and once two or three hits agree on a
+  budget (within 30%), it switches away just before reaching it again (at 95%).
+  `/limits` shows what it has learned.
 - **It waits exactly as long as the API says.** It reads `Retry-After` (seconds or
   a date), OpenRouter's `X-RateLimit-Reset`, Anthropic's
   `anthropic-ratelimit-*-reset`, and reset times inside the error body, then waits
   until then plus a second.
-- **If the API gives no reset time,** it waits 15 seconds, then 30, 60…, up to 5
-  minutes. A 40-second limit costs two blocked calls at most.
+- **If the API gives no reset time,** the error's own words ("try again in 5
+  minutes"), then the model's `rate_limit` wait, then how long its limits have lasted
+  before, else 15 seconds, then 30, 60…, up to 30 minutes.
 - **The cooldown is shared.** The first agent to hit a 429 records "blocked until
   …" in `_shared/`, and every other agent on the same API, model and key waits it
   out without trying, so a team causes one blocked call, not one each.
@@ -443,8 +462,8 @@ so it can grep it.
 **Fallback models:** `"fallback_models": ["other", "local"]` (names from
 `models`) are tried in order when the model refuses outright: withdrawn,
 renamed, a bad key, out of credit. Free models on OpenRouter come and go, so
-it's worth having one. Busy and rate-limited models are waited out instead. A
-restart goes back to `model`. With no fallback left, the agent pauses; `/model`,
+it's worth having one. They're also where a rate-limited model switches to (see
+above); busy models are waited out. A restart goes back to `model`. With no fallback left, the agent pauses; `/model`,
 `/models` and `/limits` still work then, and `/model NAME` switches and carries
 on without another message. During a rate-limit wait or a retry, `/model`
 switches at once too.
@@ -558,11 +577,29 @@ default; the agent can ask for any longer timeout on a command),
     both change. For a second approach, a risky experiment, or half of a job that
     splits. It costs as much context as the agent has, so the task needs only
     what's different for it.
-- **tmux:** when hobkin can see a tmux server (not in safe mode or on a host), the
-  agent's told it has a stage: its people work in tmux, so anything live (a dev
-  server, a log, tests re-running, a diff to look at) can go in a pane or window
-  beside theirs, named, and closed when it's done; `tmux capture-pane` reads a pane
-  they point it at. It doesn't type into a pane it didn't open unless asked.
+- **`show`** (when hobkin can see a tmux server, not in safe mode or on a host):
+  the agent's told its people work in tmux, and gets a tool to put things in front
+  of them. `{"name": "server", "command": "npm run dev"}` runs it in a pane of the
+  agent's own beside theirs, in the most recently used session (or
+  `"tmux_session"` from config), titled with its name; `"text"` shows a page of
+  text instead; showing again in the same pane stops what was there first;
+  `"close": true` closes it. `{"read": "main:1.0"}` reads any pane, theirs included,
+  when they point it at one. It doesn't type into a pane it didn't open.
+- **`pair`** pairs it with another hobkin here: the partner gets a digest of what
+  it does (what it says, commands with their last line of output, edits with the
+  text changed, files written) at the end of each turn and every 15 calls in a long
+  one, as messages from it, told it's the navigator: speak up (`send`) only for a
+  bug, a risk, a better way. `"focus"` says what to watch hardest; `"stop": true`
+  ends it. The instructions lean into peer review generally: ask a neighbour (or a
+  fresh brownie) to review what matters, review with a hot take, what was checked,
+  and findings by file and line, and take a review like cake.
+- **`tune`** lets the agent change its own harness settings, kept in its
+  `state.json` over config: `compact_at`, `compact_early`, `context_budget`,
+  `guided`, `drive_max_pushes`, `bash_timeout`, `output_limit` and
+  `rate_limit_switch_after`, each range-checked. Nothing that loosens safety or
+  spends more (safe mode, budgets, announcements) is on the list.
+- **Several looks at once:** a reply with only reads, fetches, searches and image
+  views runs them all at the same time.
   - **Where it lives:** in the agent's own `brownies/` folder (not in `hobkin
     list`), where its whole transcript stays for a look.
 - **Its own tools:** the agent can make itself tools, for a command it would
