@@ -1155,7 +1155,7 @@ good one!"
   carries a reminder to, in either mode).
 - **Never fakes success.**
 
-**Free by default; guided for small models.** A capable model is trusted to work its own
+**Free by default; guided for small models; the hobkin's choice either way.** A capable model is trusted to work its own
 way: the instructions say who it is and what its people care about, not how to go about
 a task. `"guided": true` (in config, or on one model's entry under `"models"`, which wins)
 puts small models on rails: the routine for every task (a folder per task,
@@ -1183,6 +1183,13 @@ wrap-up check and the idle nag stay quiet; it's clearly managing itself. A
 message that arrives mid-task gets no hot-take reminder either. The corrective
 nudges (echo, slips, committee voice, unread lines) still apply, since they cost
 nothing extra.
+
+**A hobkin can switch for itself.** `/guided on|off` (you can send it; so can the hobkin, with `echo '/guided on' >
+$HOBKIN_DIR/in`) beats config and lasts across restarts, so a model that chafes on the rails takes them off and one
+that struggles without puts them on. Both modes say how: the free instructions mention the rails, and the routine ends
+with how to drop it. And in free mode, after three signs of struggle in one conversation (stopping with something
+announced but not done, being pushed on with goal steps unticked, a long run of one-call replies), the hobkin is
+offered guided mode, once. Safe mode can't write its own `in`, so there it's your switch.
 
 Some things hold either way: after 8 hours or more since it last worked, the first message
 carries a line telling it to check the open items in its memory against the real thing

@@ -429,6 +429,9 @@ Each tool says how it works. The ones that make you fast:
   pushing to main, releasing, deploying, deleting cloud things, messaging):
   hobkin stops you once and explains. Everything inside this box needs nothing.
 - Nothing interactive in bash (editors, pagers, prompts): `-y`, `PAGER=cat`.
+- **Rails, if you want them:** `echo '/guided on' > $HOBKIN_DIR/in` adds a
+  step-by-step routine and hints at the moment they apply; `/guided off` takes
+  them away. Your call, and it lasts across restarts.
 - **Restarting yourself** (say after pulling a new hobkin):
   `echo /restart > $HOBKIN_DIR/in`; you carry on where you were.
 
@@ -521,6 +524,9 @@ Then four steps, each said out loud in your reply before you start the next:
 Keep MEMORY.md pointing at your current task (`Current task: fix-login in
 ~/src/app, on step 4 of 7 of its goal.`). After a break or a compaction, read it
 and your goal first, and carry on from the first unticked step.
+
+If this routine is in your way and you'd rather work your own way,
+`echo '/guided off' > $HOBKIN_DIR/in` takes it (and its hints) away.
 """
 
 
@@ -811,6 +817,9 @@ COMMAND_HELP = {
     "/compact": ("", "summarise and clear its conversation now", "Its note and its open goal carry it over."),
     "/status": ("", "what it's doing, in its log", ""),
     "/reminders": ("", "its reminders, in its log", ""),
+    "/guided": ("on|off", "the step-by-step routine and its hints, on or off, for this agent",
+                "The agent can send it itself (echo '/guided on' > $HOBKIN_DIR/in): models that chafe on rails take them "
+                "off, ones that struggle without put them on. Its choice beats config, and lasts across restarts."),
     "/veto": ("", "block every announced command waiting to run", "See \"Announce first\" in the README."),
     "/approve": ("", "let every announced command waiting to run go now (/go too)",
                  "The opposite of /veto: no waiting out the delay. The agent's told it can run them now."),
@@ -865,6 +874,12 @@ SIZE_LIMITS = {"MEMORY.md": ("memory", "memory_bytes"), "BLOOPERS.md": ("blooper
 # Hysteresis: past its limit, a file is cut back to this share of it in one go, so a line or two more doesn't bring
 # the nudge straight back (and nobody spends tokens trimming to the exact byte)
 PRUNE_TO = 0.6
+# Free mode not working out: after this many signs of it in a conversation, guided mode is offered (once)
+GUIDED_OFFER_AFTER = 3
+GUIDED_OFFER = ("[hobkin: a few times now you've stopped short or gone one call at a time. If you'd work better with "
+                "rails (a step-by-step routine and hints at the moment they apply), `echo '/guided on' > $HOBKIN_DIR/in` "
+                "switches them on; `/guided off` takes them away again. Your call: ignore this if you're fine.]")
+
 # After a direct message, idle prompts wait this long: someone's talking with it (the tests shorten it)
 CHAT_QUIET = float(os.environ.get("HOBKIN_CHAT_QUIET", 5 * 60))
 KEEP_DAYS = 30            # old archives (contexts, out logs) and finished jobs' folders are deleted after this
@@ -3087,9 +3102,33 @@ class Agent:
                 f"{f(len(self.system_prompt()) // 4)} tokens (memory {kb(mem)} KB, blooper reel {kb(blo)} KB)")
 
     def guided(self) -> bool:
-        """Guided mode (the routine and its nudges, for small models): the model's own "guided", else config's."""
+        """Guided mode (the routine and its nudges): the agent's own choice (/guided on|off, which it can send itself),
+        else its model's "guided", else config's."""
+        chosen = self.state.get("guided") if hasattr(self, "state") else None
+        if chosen is not None:
+            return bool(chosen)
         own = self.model.cfg.get("guided") if hasattr(self, "model") else None
         return bool(self.cfg.get("guided")) if own is None else bool(own)
+
+    def set_guided(self, on: bool) -> None:
+        """/guided on|off: the agent's own choice, over config, kept across restarts."""
+        self.state["guided"] = on
+        self.snap = None                               # the instructions change (the routine comes or goes)
+        self.save_state()
+        self.log("hobkin", f"guided mode {'on: the routine and its hints' if on else 'off: working its own way'}")
+
+    def struggled(self) -> str | None:
+        """A sign that free mode isn't working out (stopped with something announced but not done, pushed on with
+        goal steps unticked, a long run of one-call replies). After GUIDED_OFFER_AFTER in a conversation, once: the
+        offer of guided mode, to add to whatever's being sent."""
+        if self.guided():
+            return None
+        n = self.state["struggles"] = self.state.get("struggles", 0) + 1
+        if n < GUIDED_OFFER_AFTER or self.state.get("guided_offered"):
+            return None
+        self.state["guided_offered"] = True
+        self.save_state()
+        return GUIDED_OFFER
 
     def max_output(self) -> int | None:
         """The max_tokens to send: the model's own max_output_tokens (its entry under "models"), capped at what
@@ -3687,6 +3726,9 @@ class Agent:
             elif cmd == "/hello":                      # `hobkin chat` opening, with the folder it was opened in
                 self.operator_cwd = line.strip().split(" ", 1)[1].strip() if " " in line.strip() else None
                 self.command(cmd)
+            elif cmd == "/guided" and line.strip().lower() in ("/guided on", "/guided off"):
+                self.log("hobkin", f"command {line.strip().lower()}")
+                self.set_guided(line.strip().lower().endswith("on"))
             elif cmd == "/drive" and line.strip().lower() in ("/drive on", "/drive off"):
                 self.log("hobkin", f"command {line.strip().lower()}")
                 self.set_drive(line.strip().lower().endswith("on"))
@@ -5587,6 +5629,9 @@ class Agent:
         said = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text")
         nxt = announced_next(said)
         if nxt and self.nudge_once("announce_sent", ANNOUNCED.format(said=clip(nxt, 160, 0))):
+            offer = self.struggled()
+            if offer:
+                self.push(offer)
             return True                             # "let me commit it", then nothing: do it
         if self.guided() and len(committee_speak(said)) >= 3 and self.nudge_once("voice_sent", COMMITTEE):
             return True
@@ -5649,7 +5694,11 @@ class Agent:
         if not left or self.scheduled() or self.owe_reply:
             return False
         if not self.driving():
-            return self.nudge_once("continue_sent", KEEP_GOING.format(n=left[0], step=left[1]))
+            sent = self.nudge_once("continue_sent", KEEP_GOING.format(n=left[0], step=left[1]))
+            offer = self.struggled() if sent else None
+            if offer:
+                self.push(offer)
+            return sent
         d = self.state.setdefault("drive", {})
         cap = int(self.cfg.get("drive_max_pushes") or 30)
         if d.get("pushes", 0) >= cap:
@@ -6208,6 +6257,7 @@ class Agent:
         self.librarian(note)                                 # from the conversation that's about to go
         self.messages = [{"role": "user", "content": [{"type": "text", "text": text}]}]
         self.snap = None                                     # a new conversation: memory, goal and the rest as they are now
+        self.state["struggles"], self.state["guided_offered"] = 0, False
         self.state["compactions"] = self.state.get("compactions", 0) + 1
         self.state["recalled"] = []                          # a fresh context may be reminded again
         self.state["last_input_tokens"] = 0
@@ -6434,6 +6484,10 @@ class Agent:
                                                                           where=where, posted=posted)})
         self.answered = []
         self.single_run = self.single_run + 1 if len(calls) == 1 else 0     # one call a reply, again and again: say so
+        if self.single_run == SINGLE_RUN * 2:                          # (a long run of them, in free mode: a sign)
+            offer = self.struggled()
+            if offer:
+                results.append({"type": "text", "text": offer})
         if self.single_run >= SINGLE_RUN and self.guided() and not getattr(self, "single_sent", False):
             self.single_sent = True
             results.append({"type": "text", "text": ONE_AT_A_TIME.format(n=self.single_run)})
