@@ -469,6 +469,10 @@ after a few failed tries at the same thing, try a different way.
   conversation may not. Keep it short and true: what you're on, facts you'll need
   again (paths, ids, decisions, what people prefer), lessons learned. Delete what's
   no longer true.
+- **Open items say how to tell they're done.** Not "fix the export bug" but
+  "export bug: open until PR #42 merges (`gh pr view 42`)", or "waiting on Frank to
+  try the staging build". Things get finished where you can't see (by your people,
+  by another hobkin), so check them before you report them, and drop what's done.
 - **Blooper reel: $HOBKIN_BLOOPERS.** Your slips, one line each, told for laughs,
   with `Lesson:` and what you'll do differently. Your best 40 or so.
 - Work happens where the work is (a repo, a service's folder); your workspace
@@ -1257,6 +1261,11 @@ FORK_BRIEF = ("[from hobkin: you're a fork of {parent}: a copy of it from this m
 CHORE_GIVEN = ("[from hobkin: you've been given a chore: {name}. Read CHORE.md and your spells (if it came with any), "
                "then get it going: the first round by hand if you must, but with spells from the start, so the next "
                "round runs itself. Say in a line or two what you'll do, and how often.]")
+# Back to work after this long: the open items in its memory get checked against the real thing first
+NEW_DAY_GAP = 8 * 3600
+NEW_DAY = ("[hobkin: it's been {gap} since you last worked. Before you lean on the open items in your memory, check "
+           "each against the real thing (the PR, the ticket, the file, the run) and drop what's done. Anything you can't "
+           "check yourself, ask about in one short line (\"these look open: any done?\").]")
 GOAL_KEPT = ("[hobkin: you have an open goal: {goal}. If this adds to or changes it, fold it in with the goal tool (a "
              "subgoal, or revise) rather than dropping what you were doing.]")
 REPLY_OWED = "[hobkin: {who} is waiting for an answer: reply to them now, in your reply text, then carry on.]"
@@ -6134,6 +6143,9 @@ class Agent:
         (self.state.get("goal") or {}).pop("waiting", None)                 # someone's said something: on we go
         self.turn_said, self.plan_checked, self.idle_compact_tried = "", False, False
         self.plan_carried = False
+        last = self.state.get("last_step")
+        if last and time.time() - last >= NEW_DAY_GAP:   # back after a long gap: open items may have closed meanwhile
+            text += f"\n\n{NEW_DAY.format(gap=span_text(time.time() - last))}"
         block = {"type": "text", "text": text}
         if self.messages and self.messages[-1]["role"] == "user":
             self.messages[-1]["content"].append(block)

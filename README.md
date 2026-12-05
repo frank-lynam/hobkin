@@ -1174,8 +1174,11 @@ message that arrives mid-task gets no hot-take reminder either. The corrective
 nudges (echo, slips, committee voice, unread lines) still apply, since they cost
 nothing extra.
 
-Some things hold either way: an agent that says what it'll do next and then stops is told
-to do it, one that stops with goal steps unticked is pushed on, and someone waiting for an
+Some things hold either way: after 8 hours or more since it last worked, the first message
+carries a line telling it to check the open items in its memory against the real thing
+(the PR, the ticket, the run) and drop what's done, asking briefly about anything it can't
+check (the instructions also have it write each open item with how to tell it's done); an
+agent that says what it'll do next and then stops is told to do it, one that stops with goal steps unticked is pushed on, and someone waiting for an
 answer gets one. All of it is plain text in hobkin.py and AGENTS.md, so rein it in as you like.
 
 ## As a hearthboard worker
