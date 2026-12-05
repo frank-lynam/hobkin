@@ -31,8 +31,6 @@ agents:
   hobkin ID                 resume agent ID
   hobkin chat [ID]          talk to a running agent in this terminal (--show chores|tools|full: more than talk)
   hobkin send ID TEXT       message an agent (queued if it isn't running)
-  hobkin lend ID [NAME]     from inside a tmux pane: lend it to the agent (it works there: your ssh sessions)
-  hobkin unlend ID NAME     take it back
   hobkin list               list agents
   hobkin watch [ID ...]     one screen: every agent, what it's doing, risky-looking commands
   hobkin models [NAME | URL [KEY]]   the models an API offers (default: your model's)
@@ -420,9 +418,8 @@ Each tool says how it works. The ones that make you fast:
   parallel half of the work.
 - **pair** sends another hobkin a running digest of what you do, so it can
   catch what you miss as you go (see "Peer review").
-- **pane** (when your people use tmux): panes they lend you, logged in
-  somewhere with their own credentials, are how you work on those machines;
-  your own panes put something live beside theirs.
+- **pane** (when your people use tmux) runs a command in a pane they point you
+  at, often an ssh session logged in as them: how you work on those machines.
 - **tune** is your harness's settings, yours to change: when you'd compact,
   how long commands may run, whether you want the guided routine's rails.
 - **remind** wakes you later; **session** keeps an interactive program (a
@@ -689,43 +686,25 @@ TOOLS = [
          "stop": {"type": "boolean"}}}},
 ]
 
-# With tmux: panes, the agent's way onto machines its people are logged into (lent panes), and a place to show things
+# With tmux: run a command in one of its people's panes (often an ssh session, logged in with their credentials)
 PANE_TOOL = {
     "name": "pane",
-    "description": ("tmux panes. Your people lend you panes where they're logged in somewhere (ssh to a server with their "
-                    "own credentials, a database shell): that's how you work on those machines. `run` types a command "
-                    "into a pane and gives back its output and exit code (one line; it waits up to `timeout`, default "
-                    "120 s; `background` tells you when it's done instead); `wait` waits on one still running; `send` types "
-                    "keys (`keys` text, or a `key` like C-c, Enter, Escape, Up) for a prompt or a program that isn't a "
-                    "shell; `read` shows the screen (any pane: yours, a lent one, or a tmux target like main:1.0); `log` "
-                    "is the pane's record since it was lent, its people's commands included; `list` lists yours. Your own "
-                    "panes: `open` one beside theirs (with a `command` to run there, or `text` to show), `close` it. "
-                    "`release` gives a lent pane back."),
+    "description": ("Run a bash command in a tmux pane your people point you at (by its id, like %3, or a target like "
+                    "main:1.0): typed in as if they'd typed it, so it runs wherever that pane is (an ssh session on "
+                    "another machine, as them). You get its output and exit code back. One line; it waits up to "
+                    "`timeout` (120 s), then shows the screen so far (call again with no command to look again). With no "
+                    "command, it just shows the screen."),
     "input_schema": {"type": "object", "properties": {
-        "action": {"type": "string", "enum": ["run", "wait", "send", "read", "log", "list", "open", "close", "release"]},
-        "pane": {"type": "string", "description": "The pane's name (see list), or for read a tmux target."},
-        "command": {"type": "string"}, "text": {"type": "string"},
-        "timeout": {"type": "integer"}, "background": {"type": "boolean"},
-        "keys": {"type": "string"}, "key": {"type": "string"}, "enter": {"type": "boolean", "description": "send: press Enter after keys (default true)."},
-        "lines": {"type": "integer", "description": "read/log: how many lines back (default 200)."},
+        "target": {"type": "string", "description": "The pane: %3, main:1.0, ..."},
+        "command": {"type": "string"},
+        "timeout": {"type": "integer"},
         "announced": {"type": "string", "description": "As for bash: where you announced an outward-facing command."}},
-        "required": ["action"]}}
+        "required": ["target"]}}
 
-# A pane's record (pipe-pane) is cut back when it passes this; the end of a pane command, as it prints (the typed line
-# spells it differently, so it can't match itself); escape sequences and control characters, out of a pane's record
-PANE_LOG_MAX = 20 * 1024 * 1024
+# The end of a pane command, as it prints (the typed line spells it differently, so it can't match itself); the end
+# of a screen asking for something only its person may type
 PANE_DONE = "__HOBKIN_DONE_{nonce}__"
-TERM_JUNK = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-SHELLS = {"bash", "zsh", "sh", "fish", "dash", "ksh", "tcsh", "csh"}
-# The end of a pane's output asking for something only its person may type
 ASKS_SECRET = re.compile(r"(?i)(password|passphrase|passcode|verification code|one-time|otp|token|pin)[^\n]{0,40}[:?]\s*$")
-
-
-def terminal_text(raw: bytes) -> str:
-    """A terminal's raw output as plain text: escape sequences out, and a line overwritten with \\r (a progress bar)
-    kept as it ended up."""
-    text = TERM_JUNK.sub("", raw.decode("utf-8", "replace").replace("\r\n", "\n"))
-    return "\n".join(next((seg for seg in reversed(line.split("\r")) if seg.strip()), "") for line in text.split("\n"))
 
 
 # Tools that only look (no writes, no shell state): several in one reply run at once
@@ -867,11 +846,6 @@ COMMAND_HELP = {
     "/compact": ("", "summarise and clear its conversation now", "Its note and its open goal carry it over."),
     "/status": ("", "what it's doing, in its log", ""),
     "/reminders": ("", "its reminders, in its log", ""),
-    "/lend": ("TARGET [NAME]", "lend the agent a tmux pane (easier: `hobkin lend ID` from inside it)",
-              "A pane where you're logged in somewhere (ssh with your own credentials) is how a hobkin works on that "
-              "machine: it runs commands there with the pane tool, and what happens there is recorded for it. TARGET is a "
-              "tmux pane (%12, main:1.0). See \"Panes\" in the README."),
-    "/unlend": ("NAME", "take a lent pane back", "Its recording stops; the agent's told."),
     "/veto": ("", "block every announced command waiting to run", "See \"Announce first\" in the README."),
     "/approve": ("", "let every announced command waiting to run go now (/go too)",
                  "The opposite of /veto: no waiting out the delay. The agent's told it can run them now."),
@@ -1307,15 +1281,11 @@ BROWNIE_BRIEF = ("[from hobkin: you're a brownie (a helper agent, like the house
                 "folder is {cwd}{where}. Work it through, then end with ONE final reply that starts with `REPORT:` and "
                 "holds everything they need: findings, evidence (paths, addresses, line numbers), what you changed if "
                 "anything, and what's still unknown. Keep it tight: they read only that.]\n\n{task}")
-STAGE = ("# Panes: your way onto other machines\n\nYour people work in tmux (sessions: {sessions}), and they lend you "
-         "panes: a pane where they're logged in somewhere (ssh to a server with their own credentials, a database "
-         "shell) is how you work on that machine. Lent to you: {lent}. Use the `pane` tool: `run` a command there and get "
-         "its output, `send` keys to a prompt, `read` the screen, `log` what's happened there since. It's their "
-         "session and their credentials, so you're acting as them: take the care they would, and announce what leaves "
-         "the machine just as you would with bash. Lent panes stay open all day: don't exit their ssh or close them. "
-         "If something asks for a password or a code, ask them to type it in the pane; never ask for the secret "
-         "itself. They lend a pane with `hobkin lend {me}` from inside it (or tell them so). Your own panes (`open`) "
-         "are for putting something live beside theirs: a dev server, a log, a page of text.")
+STAGE = ("# tmux panes\n\nYour people work in tmux (sessions: {sessions}). When they point you at a pane (%3, main:1.0), "
+         "often one where they're logged in somewhere (ssh with their own credentials), the `pane` tool runs commands "
+         "in it. You're acting as them there: take the care they would, and announce what leaves the machine just as "
+         "with bash. Check the pane's header (what it's running, its title) says you're where you mean to be. If "
+         "something asks for a password or a code, ask them to type it in the pane, never for the secret itself.")
 PAIR_START = ("[from {me}] Let's pair! You're my navigator: I'll send you a digest of what I do (what I say, the "
               "commands I run, the changes I make) at the end of each turn, and as I go in a long one.{focus} Speak up when "
               "you see something worth it: a bug, a risk, a better way, something I've missed. Send it with `python3 "
@@ -3482,11 +3452,8 @@ class Agent:
                           + [f"{k} (secret, in ${e})" for k, e in (c.get("secrets") or {}).items()]) or f"{n}: none"
                 for n, c in chores.items())
             parts.append(CHORE_MODE.format(name=", ".join(chores), settings=settings or "none"))
-        if self.panes_ok() and (getattr(self, "tmux", None) or (self.state.get("panes") if hasattr(self, "state") else None)):
-            lent = [f"**{n}** ({e.get('cmd')}{': ' + e['title'] if e.get('title') else ''})"
-                    for n, e in (self.state.get("panes") or {}).items() if e.get("lent")]
-            parts.append(STAGE.format(sessions=", ".join(self.tmux or []) or "none running now",
-                                      lent=", ".join(lent) or "none yet", me=self.id))
+        if self.panes_ok() and getattr(self, "tmux", None):
+            parts.append(STAGE.format(sessions=", ".join(self.tmux)))
         if self.host():
             parts.append(HOST_NOTE.format(host=self.host(), work=self.rwork or "~/hobkin-work/" + self.id,
                                           here=os.uname().nodename))
@@ -3680,13 +3647,6 @@ class Agent:
                 where = line.strip().split(" ", 1)[1].strip() if " " in line.strip() else ""
                 self.log("hobkin", f"command /survey {where}".rstrip())
                 self.log("hobkin", self.survey(where))
-            elif cmd in ("/lend", "/unlend") and " " in line.strip():   # /lend TARGET [NAME], /unlend NAME
-                args = line.strip().split()[1:]
-                self.log("hobkin", f"command {line.strip()}")
-                if cmd == "/lend":
-                    self.lend(args[0], args[1] if len(args) > 1 else None)
-                else:
-                    self.unlend(args[0])
             elif cmd == "/models":                     # /models @SERVICE, /models star|unstar N...
                 self.models_requested = line.strip().split(" ", 1)[1].strip()
                 self.log("hobkin", f"command /models {self.models_requested}")
@@ -5495,15 +5455,13 @@ class Agent:
             self.greet_wanted = False
             where = GREET_WHERE.format(cwd=self.operator_cwd) if self.operator_cwd else ""
             greet = [GREET.format(who=self.who, stamp=self.stamp(), name=self.id, where=where)]
-        return greet + self.take_due_reminders() + self.finished_jobs() + self.finished_brownies() + \
-            (self.finished_pane_runs() if self.state.get("panes") else [])
+        return greet + self.take_due_reminders() + self.finished_jobs() + self.finished_brownies()
 
     def scheduled(self) -> bool:
         """True when the agent has set up its own next wake-up: a reminder, or a job still running.
         Then it's managing itself, and the hot-take, wrap-up and idle nudges stay quiet."""
         mine = [c for c in (self.state.get("brownies") or {}).values() if not c.get("quiet")]   # not housekeeping
-        bg = any((e.get("run") or {}).get("background") for e in (self.state.get("panes") or {}).values())
-        return bool(self.state.get("jobs")) or bool(mine) or bg or self.next_reminder_in() is not None
+        return bool(self.state.get("jobs")) or bool(mine) or self.next_reminder_in() is not None
 
     # --- nudges: where the [hobkin: ...] hints (texts and detectors: the "nudges" section) get attached
     # Small models skim long instructions but follow a hint at the moment it applies.
@@ -6526,259 +6484,56 @@ class Agent:
         return subprocess.run(["tmux", *args], capture_output=True, text=True, timeout=10, env=self.tool_env())
 
     def panes_ok(self) -> bool:
-        """Panes need tmux, and aren't for safe mode (a lent pane is its person's session, outside any sandbox)."""
+        """Panes need tmux, and aren't for safe mode (a pane is its person's session, outside any sandbox)."""
         return hasattr(self, "cfg") and not self.cfg.get("safe_mode") and bool(shutil.which("tmux"))
 
-    def pane_record(self, name: str, pid: str) -> str:
-        """Start recording what happens in pane `pid` (pipe-pane) into panes/NAME.log; its path. A record past
-        PANE_LOG_MAX is moved to NAME.log.1 first."""
-        os.makedirs(self.p("panes"), exist_ok=True)
-        path = self.p(f"panes/{name}.log")
-        if os.path.exists(path) and os.path.getsize(path) > PANE_LOG_MAX:
-            os.replace(path, path + ".1")
-        self.tmux_run("pipe-pane", "-t", pid, f"cat >> {shlex.quote(path)}")
-        return path
-
-    def lend(self, target: str, name: str | None) -> None:
-        """/lend TARGET [NAME]: a pane lent to the agent by its person (`hobkin lend ID` from inside it)."""
-        if not self.panes_ok():
-            self.log("hobkin", "can't take a pane: " + ("not in safe mode" if self.cfg.get("safe_mode") else "tmux isn't installed"))
-            return
-        r = self.tmux_run("display", "-p", "-t", target, "#{pane_id}\t#{pane_current_command}\t#{pane_title}")
-        if r.returncode or r.stdout.count("\t") < 2:
-            self.log("hobkin", f"can't lend pane {target}: {r.stderr.strip() or 'no such pane'}")
-            return
-        pid, cmd, title = r.stdout.rstrip("\n").split("\t", 2)
-        if not name:                                     # its title's host (user@host: ~), else its command
-            m = re.search(r"@([A-Za-z0-9._-]+)", title)
-            name = (m.group(1).split(".")[0] if m else cmd) or "pane"
-        name = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-") or "pane"
-        panes = self.state.setdefault("panes", {})
-        while name in panes and panes[name].get("target") != pid:
-            name += "-2"
-        panes[name] = {"target": pid, "lent": True, "by": self.who, "cmd": cmd, "title": title, "since": time.time(),
-                       "log": self.pane_record(name, pid), "run": None}
-        self.save_state()
-        self.log("hobkin", f"{self.who} lent you pane {name} ({pid}: {cmd}{', ' + title if title else ''})")
-        self.timeline(f"pane {name} lent ({cmd}: {title})")
-        self.pending.append(f"(I've lent you a tmux pane, **{name}**: it's running `{cmd}`"
-                            + (f", titled \"{title}\"" if title else "") + ". Work there with the `pane` tool.)")
-
-    def unlend(self, name: str, said: bool = True) -> str:
-        """A lent pane given back (/unlend NAME, or the agent's release): its recording stops."""
-        e = (self.state.get("panes") or {}).pop(name, None)
-        if not e:
-            return f"No pane {name}."
-        self.tmux_run("pipe-pane", "-t", e["target"])
-        self.save_state()
-        self.log("hobkin", f"pane {name} given back")
-        if said:
-            self.pending.append(f"(I've taken pane **{name}** back.)")
-        return f"Pane {name} given back (its record stays in {e.get('log')})."
-
-    def pane_check(self, name: str) -> tuple[dict | None, str | None]:
-        """(the pane, None) if it's there and safe to type into, else (None, why not). A lent pane that was in
-        something else (ssh) when lent and is back at a local shell has lost its connection: nothing goes there,
-        or it would run here, as its person."""
-        e = (self.state.get("panes") or {}).get(name)
-        if not e:
-            return None, f"No pane {name!r} (yours: {', '.join(self.state.get('panes') or {}) or 'none'})."
-        r = self.tmux_run("display", "-p", "-t", e["target"], "#{pane_current_command}")
-        if r.returncode:
-            return None, f"Pane {name} is gone (closed?)." + (" Ask your person to lend you another." if e.get("lent") else "")
-        now = r.stdout.strip()
-        if e.get("lent") and e.get("cmd") not in SHELLS and now in SHELLS:
-            return None, (f"Not run: pane {name} was in `{e['cmd']}` when it was lent, and it's at a local `{now}` now: "
-                          "the connection has probably dropped, and this would run on this machine instead. Ask your "
-                          "person to reconnect it (and lend it again).")
-        return e, None
-
-    def pane_output(self, e: dict) -> tuple[str, int | None]:
-        """What a pane command has printed so far, and its exit code once it's done (else None)."""
-        run = e["run"]
-        try:
-            with open(e["log"], "rb") as f:
-                f.seek(run["off"])
-                text = terminal_text(f.read())
-        except OSError:
-            return "", None
-        typed = text.find(f"DONE {run['nonce']}")             # the command as typed (its echo): output starts after
-        if typed >= 0:
-            text = text[text.find("\n", typed) + 1 if "\n" in text[typed:] else len(text):]
-        m = re.search(re.escape(PANE_DONE.format(nonce=run["nonce"])) + r" (\d+)", text)
-        if m:
-            return text[:m.start()].rstrip("\n"), int(m.group(1))
-        return text, None
-
-    def pane_wait(self, name: str, timeout: float) -> ToolResult:
-        """Wait for the command running in a pane; its output and exit code, or what it's shown so far."""
-        e = self.state["panes"][name]
-        end = time.time() + timeout
-        self.busy(f"running `{clip(e['run']['cmd'], 60, 0)}` in pane {name}")
+    def tool_pane(self, inp: dict) -> ToolResult:
+        """The pane tool: a command typed into a tmux pane, its output and exit code back (see PANE_TOOL). An end
+        marker printed after it says when it's done, even in a remote shell; the output is what's between the typed
+        line and the marker, from the pane's history."""
+        target = str(inp.get("target") or "").strip()
+        r = self.tmux_run("display", "-p", "-t", target, "#{pane_id} (#{pane_current_command}: #{pane_title})")
+        if not target or r.returncode or not r.stdout.startswith("%"):   # (tmux says nothing, and 0, for a %id that's gone)
+            return f"No pane {target!r}: {r.stderr.strip() or 'give its id, like %3'}", True
+        head = f"[pane {r.stdout.strip()}]"
+        screen = lambda back: self.tmux_run("capture-pane", "-p", "-J", "-t", target, "-S", str(back)).stdout.rstrip()
+        command = str(inp.get("command") or "").strip()
+        if not command:
+            return f"{head}\n{screen(-60)}", False
+        if "\n" in command:
+            return "One line (put more in a script there).", True
+        held = self.announce_check(command, inp.get("announced"))
+        if held:
+            return held
+        nonce = secrets.token_hex(4)
+        self.tmux_run("send-keys", "-t", target, "-l", f"{command}; printf '\\n__HOBKIN_%s_%s__ %s\\n' DONE {nonce} \"$?\"")
+        self.tmux_run("send-keys", "-t", target, "Enter")
+        self.log("pane", f"{target}$ {command}")
+        self.timeline(f"pane {target}: {clip(command, 300, 0)}")
+        done = re.compile(re.escape(PANE_DONE.format(nonce=nonce)) + r" (\d+)")
+        end, code, text = time.time() + float(inp.get("timeout") or 120), None, ""
+        self.busy(f"running `{clip(command, 60, 0)}` in pane {target}")
         try:
             while True:
-                out, code = self.pane_output(e)
-                if code is not None or time.time() >= end or self.stop or self.interrupt:
+                text = screen("-")
+                m = done.search(text)
+                if m or time.time() >= end or self.stop or self.interrupt:
                     break
                 self.poll_input(0.3)
         finally:
             self.busy(None)
+        typed = text.rfind(f"DONE {nonce}")                  # the command as typed: its output starts after it
+        out = text[text.find("\n", typed) + 1:] if typed >= 0 and "\n" in text[typed:] else text
+        m = done.search(out)
         keep = int(self.cfg["output_limit"])
-        if code is not None:
-            cmd, e["run"] = e["run"]["cmd"], None
-            self.save_state()
-            self.log("pane", f"{name}: exit {code}\n{clip(out, 3000, 1000)}")
-            return f"{clip(out, keep // 2, keep // 2)}\n[exit code {code}, in pane {name}]", code != 0
+        if m:
+            code = int(m.group(1))
+            out = out[:m.start()].rstrip("\n")
+            return f"{head}\n{clip(out, keep // 2, keep // 2)}\n[exit code {code}]", code != 0
         last = out.rstrip().splitlines()[-1] if out.strip() else ""
-        ask = (" It's asking for a secret: ask your person to type it in the pane (never ask them for it). Then "
-               "`wait`.") if ASKS_SECRET.search(last) else ""
-        return (f"{clip(out, keep // 2, keep // 2)}\n[still running in pane {name} after {span_text(timeout)}.{ask} "
-                "`wait` for the rest, `read` the screen, or `send` key C-c to stop it.]"), False
-
-    def finished_pane_runs(self) -> list[str]:
-        """Messages for pane commands run in the background that have finished."""
-        out = []
-        for name, e in (self.state.get("panes") or {}).items():
-            run = e.get("run")
-            if run and run.get("background"):
-                text, code = self.pane_output(e)
-                if code is not None:
-                    e["run"] = None
-                    keep = int(self.cfg["output_limit"])
-                    out.append(f"[from hobkin: `{clip(run['cmd'], 200, 0)}` finished in pane {name} (exit code {code}), "
-                               f"{self.stamp()}:]\n{clip(text, keep // 2, keep // 2)}")
-        if out:
-            self.save_state()
-        return out
-
-    def tool_pane(self, inp: dict) -> ToolResult:
-        """The pane tool (see PANE_TOOL)."""
-        act, name = inp.get("action"), inp.get("pane")
-        panes = self.state.setdefault("panes", {})
-        lines = int(inp.get("lines") or 200)
-        if act == "list":
-            rows = []
-            for n, e in panes.items():
-                r = self.tmux_run("display", "-p", "-t", e["target"], "#{pane_current_command}\t#{pane_title}")
-                now = r.stdout.strip().replace("\t", ", ") if r.returncode == 0 else "gone"
-                rows.append(f"- {n}: {'lent by ' + str(e.get('by')) if e.get('lent') else 'yours'} ({e['target']}; now {now})"
-                            + (f"; running `{clip(e['run']['cmd'], 80, 0)}`" if e.get("run") else ""))
-            return ("\n".join(rows) or "No panes. Your people lend one with `hobkin lend " + self.id + "` from inside it."), False
-        if act == "read":
-            target = panes[name]["target"] if name in panes else name
-            if not target:
-                return "Which pane? (`pane`: a name, or a tmux target like main:1.0)", True
-            r = self.tmux_run("capture-pane", "-p", "-J", "-t", target, "-S", f"-{lines}")
-            return (f"Can't read {target}: {r.stderr.strip()}", True) if r.returncode else (r.stdout.rstrip() or "(empty)", False)
-        if act == "open":
-            if not name:
-                return "Give your pane a name (`pane`).", True
-            if name in panes and self.pane_check(name)[0] is None:
-                panes.pop(name)
-            if name not in panes:
-                session = self.cfg.get("tmux_session")
-                if not session:
-                    r = self.tmux_run("list-sessions", "-F", "#{session_activity} #{session_name}")
-                    rows = sorted((ln.split(" ", 1) for ln in r.stdout.splitlines() if " " in ln), reverse=True)
-                    if not rows:
-                        return "No tmux session to open it in.", True
-                    session = rows[0][1]
-                r = self.tmux_run("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"{session}:", "-c", self.cwd())
-                if r.returncode:                               # no room there: a window of its own
-                    r = self.tmux_run("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"{session}:", "-n", name, "-c", self.cwd())
-                if r.returncode:
-                    return f"Couldn't open a pane: {r.stderr.strip()}", True
-                pid = r.stdout.strip()
-                self.tmux_run("select-pane", "-t", pid, "-T", name)
-                panes[name] = {"target": pid, "lent": False, "cmd": "", "title": name, "since": time.time(),
-                               "log": self.pane_record(name, pid), "run": None}
-                self.save_state()
-            elif panes[name].get("lent"):
-                return f"{name} is a lent pane: `run` in it instead.", True
-            else:
-                self.tmux_run("send-keys", "-t", panes[name]["target"], "C-c")
-            command = inp.get("command")
-            if command is None and inp.get("text") is not None:
-                path = self.p(f"panes/{name}.txt")
-                write_atomic(path, str(inp["text"]) + "\n")
-                command = f"clear; cat {shlex.quote(path)}"
-            if command:
-                self.tmux_run("send-keys", "-t", panes[name]["target"], "-l", command)
-                self.tmux_run("send-keys", "-t", panes[name]["target"], "Enter")
-                self.timeline(f"pane {name}: {clip(command, 200, 0)}")
-            return f"Pane {name} ({panes[name]['target']}) is open beside theirs.", False
-        if act == "close":
-            e = panes.get(name)
-            if not e:
-                return f"No pane {name!r}.", True
-            if e.get("lent"):
-                return f"{name} is lent to you, not yours to close: `release` gives it back.", True
-            self.tmux_run("kill-pane", "-t", e["target"])
-            panes.pop(name)
-            self.save_state()
-            return f"Closed pane {name}.", False
-        if act == "release":
-            return self.unlend(name or "", said=False), False
-        if act == "log":
-            e = panes.get(name)
-            if not e:
-                return f"No pane {name!r}.", True
-            raw = b""
-            for f in (e["log"] + ".1", e["log"]):
-                try:
-                    with open(f, "rb") as fh:
-                        fh.seek(max(0, os.path.getsize(f) - 400 * lines))
-                        raw += fh.read()
-                except OSError:
-                    pass
-            text = "\n".join(terminal_text(raw).splitlines()[-lines:])
-            return text or "(nothing yet)", False
-        e, why = self.pane_check(name or "")
-        if not e:
-            return why, True
-        if act == "wait":
-            if not e.get("run"):
-                return f"Nothing's running in pane {name}.", False
-            return self.pane_wait(name, float(inp.get("timeout") or 120))
-        if act == "send":
-            if inp.get("key"):
-                self.tmux_run("send-keys", "-t", e["target"], str(inp["key"]))
-            if inp.get("keys"):
-                self.tmux_run("send-keys", "-t", e["target"], "-l", str(inp["keys"]))
-                if inp.get("enter", True):
-                    self.tmux_run("send-keys", "-t", e["target"], "Enter")
-            self.timeline(f"pane {name}: keys {clip(str(inp.get('keys') or inp.get('key')), 100, 0)}")
-            time.sleep(0.5)
-            r = self.tmux_run("capture-pane", "-p", "-J", "-t", e["target"], "-S", "-30")
-            return f"Sent. The screen now:\n{r.stdout.rstrip()}", False
-        if act == "run":
-            command = str(inp.get("command") or "").strip()
-            if not command or "\n" in command:
-                return "`run` takes one line (for more, put it in a script there, or `send` it).", True
-            if e.get("run"):
-                out, code = self.pane_output(e)
-                if code is None:
-                    return (f"`{clip(e['run']['cmd'], 100, 0)}` is still running in pane {name}: `wait` for it, or `send` "
-                            "key C-c."), True
-                e["run"] = None
-            held = self.announce_check(command, inp.get("announced"))
-            if held:
-                return held
-            if os.path.exists(e["log"]) and os.path.getsize(e["log"]) > PANE_LOG_MAX:
-                e["log"] = self.pane_record(name, e["target"])
-            nonce = secrets.token_hex(4)
-            off = os.path.getsize(e["log"]) if os.path.exists(e["log"]) else 0
-            line = f"{command}; printf '\\n__HOBKIN_%s_%s__ %s\\n' DONE {nonce} \"$?\""
-            e["run"] = {"nonce": nonce, "off": off, "cmd": command, "t": time.time(), "background": bool(inp.get("background"))}
-            self.save_state()
-            self.tmux_run("send-keys", "-t", e["target"], "-l", line)
-            self.tmux_run("send-keys", "-t", e["target"], "Enter")
-            self.log("pane", f"{name}$ {command}")
-            self.timeline(f"pane {name}: {clip(command, 300, 0)}")
-            if inp.get("background"):
-                return f"Running in pane {name}: a message comes when it's done (or `wait`).", False
-            return self.pane_wait(name, float(inp.get("timeout") or 120))
-        return f"No action {act!r}: run, wait, send, read, log, list, open, close or release.", True
+        ask = " It's asking for a secret: ask your person to type it in the pane." if ASKS_SECRET.search(last) else ""
+        return (f"{head}\n{clip(out, keep // 2, keep // 2)}\n[still running after {span_text(float(inp.get('timeout') or 120))}."
+                f"{ask} Call pane with no command to look again.]"), False
 
     def alert(self, text: str) -> None:
         """Run alert_command with the news in $HOBKIN_ALERT: for what the agent can't say itself."""
@@ -6936,8 +6691,7 @@ class Agent:
                 wait = max(0.0, idle_since + every - time.time()) if prompt else every if quiet else 3600
                 self.next_idle_prompt = idle_since + every if prompt else None
                 nxt = self.next_reminder_in()
-                if self.state.get("jobs") or self.state.get("brownies") or any(
-                        (e.get("run") or {}).get("background") for e in (self.state.get("panes") or {}).values()):
+                if self.state.get("jobs") or self.state.get("brownies"):
                     nxt = min(nxt, 1.0) if nxt is not None else 1.0   # look for finished jobs and brownies every second
                 self.poll_input(min(wait, nxt) if nxt is not None else wait)
                 if prompt and not self.pending and not self.paused and time.time() - idle_since >= every:
@@ -8722,21 +8476,6 @@ def main(argv):
         if len(argv) < 3:
             sys.exit("usage: hobkin send ID TEXT")
         return cmd_send(argv[1], " ".join(argv[2:]))
-    if argv[:1] in (["lend"], ["unlend"]):              # a tmux pane lent to an agent (from inside it), or taken back
-        if argv[0] == "unlend":
-            if len(argv) != 3:
-                sys.exit("usage: hobkin unlend ID NAME")
-            return cmd_send(argv[1], f"/unlend {argv[2]}")
-        args, target = [a for a in argv[1:] if not a.startswith("--pane")], None
-        for a in argv[1:]:
-            if a.startswith("--pane="):
-                target = a.split("=", 1)[1]
-        target = target or os.environ.get("TMUX_PANE")
-        if not args or not target:
-            sys.exit("usage: hobkin lend ID [NAME] [--pane=TARGET]  (from inside the pane, or name it with --pane)")
-        cmd_send(args[0], f"/lend {target}" + (f" {args[1]}" if len(args) > 1 else ""))
-        print(f"lent: {args[0]} can work in this pane now; `hobkin unlend {args[0]} NAME` takes it back")
-        return
     if len(argv) > 1:
         sys.exit(__doc__)
     if argv:

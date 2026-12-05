@@ -582,32 +582,17 @@ default; the agent can ask for any longer timeout on a command),
     both change. For a second approach, a risky experiment, or half of a job that
     splits. It costs as much context as the agent has, so the task needs only
     what's different for it.
-- **`pane`**: tmux panes, the way a hobkin works on machines you're logged into.
-  You ssh somewhere with your own credentials (or open a database shell, a VPN'd
-  box) in a pane, and lend it: `hobkin lend ID [NAME]` from inside the pane (or
-  `/lend TARGET [NAME]` in chat; `hobkin unlend ID NAME` or `/unlend NAME` takes it
-  back). The pane stays yours and stays open all day; the agent's told it has it,
-  and hobkin records everything that happens there (`pipe-pane`, into its
-  `panes/NAME.log`), your own commands included. Then:
-  - `run` types a one-line command into it and gives back just its output and exit
-    code: hobkin adds a marker that prints when the command ends, so it knows when
-    it's done even in a remote shell (bash, zsh or sh there). It waits up to
-    `timeout` (120 s), then says it's still running (`wait` for the rest, `send`
-    C-c to stop it); `background` sends a message when it's done instead.
-  - A command that stops at a password, passphrase or code prompt is handed back:
-    the agent asks you to type it in the pane, never for the secret itself.
-  - `send` types keys (text, or C-c, Enter, Up...) for prompts and programs that
-    aren't a shell; `read` shows the screen (any pane: a lent one, its own, or a
-    tmux target you point it at); `log` is the pane's record since it was lent.
-  - **A dropped connection stops it:** a pane lent while running ssh (or anything
-    but a shell) that's back at a local shell has lost its connection, and nothing
-    is typed there: it would run on this machine, as you. The agent asks you to
-    reconnect and lend it again.
-  - Announce-first applies there as in bash. Panes aren't offered in safe mode: a
-    lent pane is your session, outside any sandbox.
-  - `open` gives the agent a pane of its own beside yours (in your most recently
-    used session, or config's `"tmux_session"`) for something live: a dev server,
-    a log, a page of `text`; `close` closes it; `release` gives a lent one back.
+- **`pane`** (with tmux, not in safe mode) runs a bash command in a pane you point
+  it at (`%3`, `main:1.0`): typed in as if you'd typed it, so it runs wherever that
+  pane is, typically an ssh session you've logged into with your own credentials.
+  That's how a hobkin works on those machines: no setup, just tell it the pane. It
+  gets back the command's output and exit code (hobkin adds a marker that prints
+  when the command ends, so it knows even in a remote shell: bash, zsh or sh
+  there), with a header saying what the pane is running and its title, so it can
+  see it's where it meant to be. It waits up to `timeout` (120 s), then shows the
+  screen so far; with no command it just shows the screen. A command that stops at
+  a password or code prompt is handed back to you to type. Announce-first applies,
+  as in bash.
 - **`pair`** pairs it with another hobkin here: the partner gets a digest of what
   it does (what it says, commands with their last line of output, edits with the
   text changed, files written) at the end of each turn and every 15 calls in a long
