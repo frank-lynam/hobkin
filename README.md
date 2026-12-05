@@ -194,8 +194,8 @@ tmux, or a systemd user service.
 | `queue`, `lock` | Messages sent while it was stopped; the process lock. |
 
 `~/.hobkins/_shared/` holds what all agents share: `config.json`, `AGENTS.md` (how
-to work as a hobkin: a task routine with goals, failure handling,
-organization, memory and tidying up; created on first run, edit freely: it's never
+to work as a hobkin: who it is, what its people care about, and what its tools are
+good for; no routine, unless guided mode adds one; created on first run, edit freely: it's never
 overwritten, so new defaults reach it only if you delete it), an optional `SOUL.md`,
 any other `.md` instructions, `secrets.env`, `keys/` (API keys from setup, readable
 only by you) and `skills/`. `~/.hobkins/_incidents/` holds shared incidents' holds.
@@ -397,30 +397,37 @@ asked again before each compaction, after a "too long" error that doesn't say th
 limit, and on `/limits`.
 `state.json` records where the number came from.
 
-**Compaction, at good moments.** The window it works within is the model's, within
-`context_budget`. The default, `"auto"`, uses the whole window up to 200,000 tokens,
-and 40% of a bigger one, never less than 200,000 (a 1M model works within 400,000;
-128,000 while the window isn't known yet). A number caps it instead; `null` uses the
-model's full window. Why not always the whole window: every step resends the whole
-context, so a bigger one is a slower start to every step; models get worse with very
-long contexts well before they're full (old output and stale plans compete with what
-matters now), and compaction is also a reset that often makes the agent sharper; it
-needs room of its own (the history plus the note); and one big command output can
-jump the context by tens of thousands of tokens. Where your limit is on requests
-rather than tokens, raising `context_budget` (in the agent's own `config.json`) trades
-a little speed for fewer compactions. On start, `/model` and `/limits`, hobkin says
-where its numbers come from: `context 1,000,000 (anthropic models API), working within
-400,000 (auto: 40% of a big window); instructions about 21,000 tokens (memory 5.1 KB,
-blooper reel 2 KB)`.
-- **Past `compact_early` (75%) of the room the conversation has** (the window less
-  the instructions), the agent is told once to read narrowly and keep its memory
-  current. It's compacted at the next good moment: right after it ticks a step of
-  its goal, or when it finishes a task (that one happens quietly, without
-  waking it).
-- **Past `compact_at` (80%)** it's compacted wherever it is, as a fallback.
+**Room to think, and compaction that keeps the thread.** The window it works within is
+the model's, within `context_budget`. The default, `"auto"`, is the model's whole window
+(128,000 while it isn't known yet): today's big models work well deep into a long context,
+and every compaction loses something. In guided mode (below), `"auto"` is the whole window
+up to 200,000 tokens and 40% of a bigger one, since small models get forgetful long before
+they're full. A number caps it; `null` is the model's full window either way. On start,
+`/model` and `/limits`, hobkin says where its numbers come from: `context 1,000,000
+(anthropic models API), working within 1,000,000 (auto: the whole window); instructions
+about 21,000 tokens (memory 5.1 KB, blooper reel 2 KB)`.
+- **Past `compact_early` (85%) of the room the conversation has** (the window less
+  the instructions), the agent is told once to get what it'll want later into its
+  memory. Room is made at the next good moment: right after it ticks a step of its
+  goal, or when it finishes a task (quietly, without waking it).
+- **Past `compact_at` (90%)** room is made wherever it is, as a fallback.
+- **Old output goes first.** Command output is most of what fills a context, and it
+  can be read again; the agent's own reasoning and what people said can't. So hobkin
+  first sheds old tool results, oldest first and never from the newest few messages,
+  until the conversation is at half its room. Each becomes a line saying where the whole
+  of it is kept (the archive, by message number) and how it began. The conversation
+  itself carries on word for word. Only when shedding can't get it under 70% is it
+  summarised (below); `/compact` always summarises.
 - **A big command output is counted as it arrives,** not after the next request,
   so one huge output can't blow the window before anything notices.
-- **What carries it over** is its compaction note plus its open goal, word
+- **The prompt cache survives the work.** Memory, the blooper reel, the goal and
+  reminders are shown in the instructions as they were when the conversation began,
+  and stay put until the next summary or restart (the agent's own changes to them
+  are in the conversation anyway). A system prompt that changed with every memory
+  edit or ticked step would throw away the cache for the whole conversation behind
+  it, every time: at 500k tokens, that's most of the bill. Guided mode shows them
+  live, every step.
+- **What carries over a summary** is its compaction note plus its open goal, word
   for word. The note is its own summary, including, for each file it read, what
   it'll need from it later; the goal is the plan, so it picks up at the first
   unticked step. Mid-task, the last two command results come over too (shortened),
@@ -479,13 +486,14 @@ default; the agent can ask for any longer timeout on a command),
 - **`remind`** sets a reminder to wake itself later, and **`reminders`** lists
   or cancels them (see below).
 - **`skill`** opens a skill by name.
-- **`goal`** sets the goal for the task it's on: the goal, how it works, why it
-  doesn't, what would, and the steps. hobkin keeps it (in `state.json`: no file
-  lands in anyone's repo), shows the thinking in the chat, keeps the goal in the
-  agent's instructions (through compaction and restarts), and ticks steps with
-  `{"done": [N]}`; called with nothing, it shows the goal. File changes (other
-  than its memory) aren't made until there's a goal (or the agent has said **What would:**), once per
-  turn: a second try goes through.
+- **`goal`** is for big or long work: the goal and its steps (and, if it likes, how
+  it works, why it doesn't, what would). hobkin keeps it (in `state.json`: no file
+  lands in anyone's repo), shows the thinking in the chat, carries it through
+  compaction and restarts, pushes the agent on while steps are left, and ticks
+  steps with `{"done": [N]}`; called with nothing, it shows the goal. Small jobs
+  don't need one. In guided mode, file changes (other than its memory) wait until
+  there's a goal (or the agent has said **What would:**), once per turn: a second
+  try goes through.
   - **Stopping early:** if a turn ends with steps unticked, hobkin says "carry
     on with step N" once, not the wrap-up check. The wrap-up's "all done?" is
     for a finished goal. Under drive, hobkin pushes every time (see `/drive`).
@@ -543,6 +551,18 @@ default; the agent can ask for any longer timeout on a command),
     wake-ups or board.
   - **What it does:** it can't ask questions, so it decides and says what it
     assumed. It ends with a `REPORT:`, which is what comes back, with its cost.
+  - **Forks:** `"fork": true` sends a copy of the agent itself: it starts with the
+    whole conversation so far (and a copy of its memory and reel), on the agent's
+    own model, and works its task in parallel, told to leave everything else to the
+    original and to work in a copy (a worktree, a branch) of anything they might
+    both change. For a second approach, a risky experiment, or half of a job that
+    splits. It costs as much context as the agent has, so the task needs only
+    what's different for it.
+- **tmux:** when hobkin can see a tmux server (not in safe mode or on a host), the
+  agent's told it has a stage: its people work in tmux, so anything live (a dev
+  server, a log, tests re-running, a diff to look at) can go in a pane or window
+  beside theirs, named, and closed when it's done; `tmux capture-pane` reads a pane
+  they point it at. It doesn't type into a pane it didn't open unless asked.
   - **Where it lives:** in the agent's own `brownies/` folder (not in `hobkin
     list`), where its whole transcript stays for a look.
 - **Its own tools:** the agent can make itself tools, for a command it would
@@ -1081,11 +1101,18 @@ good one!"
 - **Good enough beats better.** It ships the working version and moves on.
 - **The opposite of a yes-man.** It laughs at bad ideas, its own included, and
   does the better thing.
-- **Hot takes.** It rates each task out of five stars.
+- **Goes wide.** Slow things run in the background, side quests go to brownies,
+  two approaches go to two forks of itself.
 - **Never fakes success.**
+- **Hot takes,** in guided mode: it rates each task out of five stars.
 
-Small models skim long instructions, so hobkin also nudges at the moment each
-behaviour matters:
+**Free by default; guided for small models.** A capable model is trusted to work its own
+way: the instructions say who it is and what its people care about, not how to go about
+a task. `"guided": true` (in config, or on one model's entry under `"models"`, which wins)
+puts small models on rails: the routine for every task (hot take, a folder per task,
+**How it works:** / **Why it doesn't:** / **What would:**, a goal before any file change,
+the wrap-up) is added to the instructions, memory and goal are shown live, and these
+nudges keep them on it, at the moment each behaviour matters:
 - **A message from you** carries a reminder to give a hot take first (a hello
   or a question just gets answered).
 - **A clear slip** (a file-tool error, a command that wasn't found) gets a
@@ -1108,7 +1135,9 @@ message that arrives mid-task gets no hot-take reminder either. The corrective
 nudges (echo, slips, committee voice, unread lines) still apply, since they cost
 nothing extra.
 
-All of it is plain text in hobkin.py and AGENTS.md, so rein it in as you like.
+Some things hold either way: an agent that says what it'll do next and then stops is told
+to do it, one that stops with goal steps unticked is pushed on, and someone waiting for an
+answer gets one. All of it is plain text in hobkin.py and AGENTS.md, so rein it in as you like.
 
 ## As a hearthboard worker
 
