@@ -892,6 +892,15 @@ deadline: hiding it wouldn't stop it from reading its own config, and knowing
 when it's handing back helps it plan the hand-over. hobkin can't grant `sudo`: for a crisis account with more
 privileges, run the agent as that user.
 
+## History: everything your hobkins did, searchable
+
+With lorewell installed (`pip install "hobkin[lore]"`), every hobkin here can search everything any of them has
+said, been told, run and seen, word for word, through the `history` skill they're all offered. Nothing to set up:
+as a hobkin starts, lorewell sets up the log (`_shared/history.log.db`, reading every hobkin's out logs, brownies'
+too) and the skill, and catches the log up in the background. Before hobkin deletes an archive (after 30 days), it
+reads it into the history first, so nothing goes unread. hobkin itself doesn't change what it writes; lorewell reads
+the out logs it always has (see lorewell's README, "Logs").
+
 ## The field lore: what your hobkins know about your world
 
 With [lorewell](https://github.com/frank-lynam/lorewell) installed (`pip install hobkin[lore]`, or

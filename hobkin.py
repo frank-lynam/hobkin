@@ -81,7 +81,7 @@ message. Or run the file directly: python3 hobkin.py ... More: https://github.co
 
 from __future__ import annotations
 
-__version__ = "0.8.0"
+__version__ = "0.8.1"
 
 import email.utils
 import base64
@@ -908,6 +908,15 @@ def open_field_lore():
         except ImportError:
             return None
     return lorewell.Living(FIELD_LORE) if hasattr(lorewell, "Living") else None
+
+
+def open_history():
+    """The history of every hobkin here (lorewell's log of their out logs, with the history skill they all get), set
+    up by lorewell itself; None when lorewell isn't installed (or is too old for it)."""
+    if open_field_lore() is None and "lorewell" not in sys.modules:   # (open_field_lore finds lorewell, wherever it is)
+        return None
+    import lorewell
+    return lorewell.hobkin_history(HOME) if hasattr(lorewell, "hobkin_history") else None
 
 
 def pip_install(pkg: str) -> str:
@@ -2804,6 +2813,9 @@ class Agent:
         self.moved = False                                 # popped elsewhere: stopping, and not stashed again
         self.lore = open_field_lore() if self.cfg.get("field_lore", True) else None
         self.lore_looked = time.time()
+        self.history = None
+        if not self.brownie_of:                            # the history (lorewell's): set up and caught up, meanwhile
+            threading.Thread(target=self.start_history, daemon=True).start()
         self.repair_context()
         if self.glass_ended is not None:
             self.add_user(GLASS_ENDED.format(stamp=self.stamp(), how=self.glass_ended, log=self.glass_log,
@@ -6274,6 +6286,12 @@ class Agent:
         """Delete archives and finished jobs' folders older than KEEP_DAYS (the newest archive stays: the
         context points at it)."""
         cutoff = time.time() - KEEP_DAYS * 86400
+        if getattr(self, "history", None) is not None:         # the history reads them first, so none goes unread
+            try:
+                self.history.sync()
+            except Exception as e:
+                self.log("tidy", f"history: couldn't catch up before tidying the archive ({e}); keeping it")
+                return
         names = sorted(os.listdir(self.p("archive"))) if os.path.isdir(self.p("archive")) else []
         newest = {max((n for n in names if n.startswith(k)), default=None) for k in ("context-", "out-")}
         for name in names:
@@ -6335,6 +6353,19 @@ class Agent:
                      + (f"\n... ({len(diff) - 40} more lines)" if len(diff) > 40 else ""))
             self.timeline(f"instructions {what}: {path}")
 
+    def start_history(self) -> None:
+        """Set up the history (lorewell's log of every hobkin's out logs, and the history skill) and catch it up:
+        quietly, in the background, never in the way."""
+        try:
+            h = open_history()
+            if h is not None:
+                n = h.sync()
+                self.history = h
+                if n:
+                    self.log("tidy", f"history: {n} new events in {h.path} (the history skill searches it)")
+        except Exception as e:                                   # the history is extra: it never stops a hobkin
+            self.log("tidy", f"history: not set up ({e})")
+
     def look_for_lore(self) -> None:
         """No field lore yet, but it's wanted: look for lorewell again now and then (it may have just been installed)."""
         if self.lore or not self.cfg.get("field_lore", True) or time.time() - getattr(self, "lore_looked", 0) < 60:
@@ -6343,6 +6374,8 @@ class Agent:
         self.lore = open_field_lore()
         if self.lore:
             self.log("hobkin", f"field lore: on now (lorewell is installed); {len(self.lore.topics())} topics in {FIELD_LORE}")
+            if self.history is None and not self.brownie_of:
+                threading.Thread(target=self.start_history, daemon=True).start()
 
     def step(self) -> None:
         """One model call, then run any commands it asked for."""
