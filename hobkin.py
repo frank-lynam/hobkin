@@ -7040,7 +7040,10 @@ class HarnessHost(Agent):
 
     def run_tool(self, name: str, inp: dict) -> ToolResult:
         if name == "say":
-            super().log("agent", str(inp.get("text") or ""))
+            text = str(inp.get("text") or "").strip()
+            if not text:                              # a misnamed field said nothing: say so, don't claim it was said
+                return f"Nothing said: put your words in \"text\" (got {sorted(inp) or 'no fields'}).", True
+            super().log("agent", text)
             return "Said.", False
         if name == "brownie":
             inp = {**inp, "fork": False, "wait": False}  # waiting would hold the harness's tool call: it reports back

@@ -2380,6 +2380,9 @@ try:
           "You're kin, a hobkin" in persona and "harness's rules stand" in persona and "# How you are" in persona
           and "what they're good for" not in persona, persona[:300])
     check("[mcp] say puts the agent's words in its log", not said["isError"] and "agent> an answer mid-turn" in read_or_empty(d + "/out"))
+    wrong = rpc(7, "tools/call", {"name": "say", "arguments": {"message": "lost words"}})["result"]
+    check("[mcp] a say without its text field is an error, not a silent 'Said.'",
+          wrong["isError"] and "text" in wrong["content"][0]["text"] and "lost words" not in read_or_empty(d + "/out"), wrong)
     mp.kill()
     check("no invalid requests at all", "INVALID" not in open(LOG).read(), [l for l in open(LOG) if "INVALID" in l][:3])
 finally:
