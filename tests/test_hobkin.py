@@ -2383,6 +2383,10 @@ try:
     wrong = rpc(7, "tools/call", {"name": "say", "arguments": {"message": "lost words"}})["result"]
     check("[mcp] a say without its text field is an error, not a silent 'Said.'",
           wrong["isError"] and "text" in wrong["content"][0]["text"] and "lost words" not in read_or_empty(d + "/out"), wrong)
+    odd = rpc(8, "tools/call", {"name": "remind", "arguments": {"message": "x", "in": "1h", "colour": "soon"}})["result"]
+    check("[mcp] any tool: a field it doesn't know is an error naming the fields it has, and nothing is done",
+          odd["isError"] and "no field colour" in odd["content"][0]["text"] and "message (required)" in odd["content"][0]["text"]
+          and "soon" not in read_or_empty(d + "/reminders.json"), odd)
     mp.kill()
     check("no invalid requests at all", "INVALID" not in open(LOG).read(), [l for l in open(LOG) if "INVALID" in l][:3])
 finally:

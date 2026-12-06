@@ -1370,6 +1370,17 @@ def talks_by_echo(command: str) -> bool:
 TIME_FMT = "%Y-%m-%d %H:%M:%S"
 
 
+def bad_args(schema: dict, inp: dict) -> str:
+    """Why these arguments don't fit the tool's schema ('' if they do): a missing required field or one it doesn't
+    know. A harness may call a tool without having read its schema; a misnamed field must fail, not do nothing."""
+    props, need = schema.get("properties") or {}, schema.get("required") or []
+    missing, unknown = [k for k in need if k not in inp], [k for k in inp if k not in props]
+    if not (missing or unknown):
+        return ""
+    said = "; ".join(x for x in (missing and f"missing {', '.join(missing)}", unknown and f"no field {', '.join(unknown)}") if x)
+    return f"Not run: {said}. Its fields: {', '.join(f'{k}' + (' (required)' if k in need else '') for k in props)}."
+
+
 def parse_duration(text: str) -> float:
     """'20m', '2h', '1d', '1h30m', '90s', '2 weeks' -> seconds."""
     t = str(text).strip().lower().replace(" ", "")
@@ -7062,6 +7073,10 @@ class HarnessHost(Agent):
             result = {}
         elif method == "tools/list":
             result = {"tools": self.mcp_tools()}
+        elif method == "tools/call" and params.get("name") in HARNESS_TOOLS \
+                and (bad := bad_args(next(t["inputSchema"] for t in self.mcp_tools() if t["name"] == params["name"]),
+                                     params.get("arguments") or {})):
+            result = {"content": [{"type": "text", "text": bad}], "isError": True}
         elif method == "tools/call" and params.get("name") in HARNESS_TOOLS:
             with self.mutex:
                 self.state = self.load_state()
