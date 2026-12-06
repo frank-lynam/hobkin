@@ -595,10 +595,15 @@ TOOLS = [
      "description": ("Set a reminder to wake yourself later: when it's due you get a message with its text. Give "
                      "`in` (e.g. \"20m\", \"2h\", \"1d\", \"1h30m\") or `at` (local time: \"2026-10-17 09:00\", "
                      "\"09:00\" for the next 9 o'clock, \"tomorrow 09:00\"), and optionally `every` to repeat (at least "
-                     "5m). Use it instead of waiting in bash, then end your turn. The reply says exactly when it will fire."),
+                     "5m). Use it instead of waiting in bash, then end your turn. The reply says exactly when it will fire. "
+                     "To wake when something happens rather than at a time, give `when`: a shell command, run every "
+                     "`every` (default 1m), that fires the reminder with its output the first time it exits 0; `in`/`at` "
+                     "is then when to give up (default 24h), which wakes you too. Make it succeed on every ending, "
+                     "not just the good one (a CI run that failed is finished too)."),
      "input_schema": {"type": "object", "properties": {
          "message": {"type": "string", "description": "What to tell yourself: what to check or do, with any ids or paths."},
-         "in": {"type": "string"}, "at": {"type": "string"}, "every": {"type": "string"}},
+         "in": {"type": "string"}, "at": {"type": "string"}, "every": {"type": "string"},
+         "when": {"type": "string", "description": "A shell command: fire when it exits 0 (e.g. `gh run view 123 --json status -q .status | grep -qx completed`)."}},
          "required": ["message"]}},
     {"name": "reminders",
      "description": "List your reminders, or cancel one by id.",
@@ -5567,6 +5572,9 @@ class Agent:
             try:
                 r["_due"] = datetime.strptime(r["due"], TIME_FMT).timestamp()
                 r["_every"] = parse_duration(r["every"]) if r.get("every") else None
+                r["_until"] = datetime.strptime(r["until"], TIME_FMT).timestamp() if r.get("until") else None
+                if r.get("when") and not r["_every"]:
+                    r["_every"] = 60.0
                 items.append(r)
             except (KeyError, ValueError) as e:
                 self.warn_once(f"reminder {r}", f"skipping a reminder in reminders.json I can't read ({e}): {r}")
@@ -5578,8 +5586,10 @@ class Agent:
 
     def reminder_lines(self, items):
         now_t = time.time()
-        return [f"#{r['id']}: {when_text(r['_due'])} (in {span_text(max(0, r['_due'] - now_t))})"
-                + (f", repeats every {r['every']}" if r.get("every") else "") + f": {r['message']}"
+        return [(f"#{r['id']}: when `{r['when']}` succeeds (checked every {span_text(r['_every'])}, until "
+                 f"{when_text(r['_until'] or r['_due'])})" if r.get("when") else
+                 f"#{r['id']}: {when_text(r['_due'])} (in {span_text(max(0, r['_due'] - now_t))})"
+                 + (f", repeats every {r['every']}" if r.get("every") else "")) + f": {r['message']}"
                 for r in sorted(items, key=lambda r: r["_due"])]
 
     def tool_remind(self, inp: dict) -> ToolResult:
@@ -5590,6 +5600,8 @@ class Agent:
         data, ok = self.load_reminders()
         if not ok:
             return "reminders.json is broken; ask the operator to fix it.", True
+        if str(inp.get("when") or "").strip():
+            return self.remind_when(inp, message, data, now_t)
         try:
             every = parse_duration(inp["every"]) if inp.get("every") else None
             if every is not None and every <= 0:
@@ -5621,6 +5633,44 @@ class Agent:
         return (f"Reminder #{rid} set for {when_text(due)} (in {span_text(max(0, due - now_t))})"
                 + (f", then every {inp['every']}" if every else "") + f". It's now {when_text(now_t)}.{hint}"), False
 
+    def remind_when(self, inp: dict, message: str, data: dict, now_t: float) -> ToolResult:
+        """A watch: `when` is run every `every` (default 1m) until it exits 0 or `in`/`at` (default 24h) passes."""
+        try:
+            every = parse_duration(inp["every"]) if inp.get("every") else 60.0
+            if inp.get("in") and inp.get("at"):
+                return "Give either `in` or `at` (when to give up), not both.", True
+            until = (now_t + parse_duration(inp["in"]) if inp.get("in") else parse_at(inp["at"], now_t) if inp.get("at")
+                     else now_t + 86400)
+        except ValueError as e:
+            return f"{e}. It's now {when_text(now_t)}.", True
+        if every < 10:
+            return "`every` for a watch is at least 10s: each check runs a command.", True
+        rid = data["next_id"]
+        data["next_id"] += 1
+        fmt = lambda t: time.strftime(TIME_FMT, time.localtime(t))
+        data["items"].append({"id": rid, "message": message, "when": str(inp["when"]).strip(), "due": fmt(now_t + every),
+                              "every": str(inp.get("every") or "1m"), "until": fmt(until), "set": fmt(now_t),
+                              "_due": now_t + every, "_every": every, "_until": until})
+        self.save_reminders(data)
+        return (f"Reminder #{rid} set: watching `{inp['when']}` every {span_text(every)}, first check "
+                f"{when_text(now_t + every)}; it fires with the command's output when it exits 0, or gives up "
+                f"{when_text(until)}. It's now {when_text(now_t)}."), False
+
+    def run_check(self, command: str, timeout: float) -> tuple[int, str]:
+        """(exit code, output) of a short command, sandboxed like any command (or on the host): watches and wakes."""
+        try:
+            if self.host():
+                rw = self.remote_work()
+                r = subprocess.run(self.ssh_argv("bash --login -s"), input=self.remote_script(command, rw),
+                                   capture_output=True, text=True, timeout=timeout, env=self.ssh_env())
+            else:
+                cwd = self.work if os.path.isdir(self.work) else self.dir   # (a harness's agent may have no workspace)
+                r = subprocess.run(self.sandboxed(["bash", "-c", command]), cwd=cwd, env=self.safe_env(self.tool_env()),
+                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+            return r.returncode, (r.stdout + r.stderr).strip()
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return -1, f"(it couldn't run: {e})"
+
     def tool_reminders(self, inp: dict) -> ToolResult:
         data, ok = self.load_reminders()
         note = ""
@@ -5646,7 +5696,23 @@ class Agent:
         if not due:
             return []
         out = []
+        for r in list(due):
+            if not r.get("when"):
+                continue
+            code, said = self.run_check(r["when"], 60)
+            tail = "\n".join(said.splitlines()[-30:])
+            fmt = lambda t: time.strftime(TIME_FMT, time.localtime(t))
+            if code == 0 or now_t >= (r["_until"] or 0):
+                data["items"].remove(r)
+                head = ("`{0}` succeeded" if code == 0 else "gave up: `{0}` still hadn't succeeded (exit code " + str(code) + ")").format(r["when"])
+                out.append(f"[Reminder #{r['id']}, set {r.get('set', '?')[:16]}: {head}. It's now {when_text(now_t)}.]\n"
+                           f"{r['message']}" + (f"\nIt printed:\n{tail}" if tail else ""))
+            else:
+                r["_due"] = now_t + r["_every"]
+                r["due"] = fmt(r["_due"])
         for r in due:
+            if r.get("when"):
+                continue
             late = now_t - r["_due"]
             text = f"[Reminder #{r['id']}, set {r.get('set', '?')[:16]} for {when_text(r['_due'])}"
             text += f"; {span_text(late)} late (hobkin wasn't running then)" if late > 90 else ""

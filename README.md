@@ -525,7 +525,8 @@ default; the agent can ask for any longer timeout on a command),
     Windows line endings are handled.
   - Paths are relative to the shell's folder; `$HOBKIN_WORK`, `$HOBKIN_MEMORY`
     and `~` work.
-- **`remind`** sets a reminder to wake itself later, and **`reminders`** lists
+- **`remind`** sets a reminder to wake itself later (or when a command first
+  succeeds), and **`reminders`** lists
   or cancels them (see below).
 - **`skill`** opens a skill by name.
 - **`goal`** is for big or long work: the goal and its steps (and, if it likes, how
@@ -1006,6 +1007,15 @@ An agent can schedule its own wake-ups: `remind` with `in` ("20m", "2h",
 time it will fire, because small models are bad at time arithmetic. When it's
 due, the agent gets a message: "[Reminder #3, set … for …. It's now …]" and
 then its own text.
+
+A reminder can wait for something to happen instead: `when` is a shell
+command, run every `every` (default 1m, at least 10s; sandboxed like any
+command, on the host if there is one), and the reminder fires with what the
+command printed the first time it exits 0. `in` or `at` is then when to give
+up (default 24h); giving up wakes the agent too, with the last output, so a
+watch never goes quiet. Write the command to succeed on every ending: `gh run
+view 123 --json status -q .status | grep -qx completed` fires for a failed run
+as well as a passing one.
 
 - **Idle:** it wakes straight away.
 - **Mid-task:** nothing is interrupted. The reminder arrives with the result of
