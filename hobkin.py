@@ -83,7 +83,7 @@ message. Or run the file directly: python3 hobkin.py ... More: https://github.co
 
 from __future__ import annotations
 
-__version__ = "0.8.2"
+__version__ = "0.8.3"
 
 import email.utils
 import base64
@@ -109,6 +109,7 @@ import shlex
 import struct
 import shutil
 import pty
+import socket
 import ssl
 import signal
 import subprocess
@@ -192,7 +193,7 @@ DEFAULT_CONFIG = {
     # posts what it's about to do, waits announce_delay seconds for objections, then runs it.
     "announce_first": {
         "force push": r"\bgit\s+push\b[^\n;|&]*\s(--force\b|-f\b|--force-with-lease\b)",
-        "push to main": r"\bgit\s+push\b[^\n;|&]*\s(main|master)\b",
+        "push to main": r"\bgit\s+push\b[^\n;|&]*[\s:+/](main|master)\b",
         "publish a package": r"\b(npm|pnpm|yarn)\s+publish\b|\btwine\s+upload\b|\b(flit|poetry|cargo)\s+publish\b|\bgem\s+push\b",
         "make a release": r"\bgh\s+release\s+create\b",
         "push an image": r"\bdocker\s+push\b",
@@ -3274,6 +3275,16 @@ class Agent:
         if r.returncode:
             raise self.host_error(r)
 
+    def fs_chmod_x(self, full: str) -> None:
+        """Make a file executable (for whoever can read it), here or on the host."""
+        if self.is_local(full):
+            mode = os.stat(full).st_mode
+            os.chmod(full, mode | (mode & 0o444) >> 2)
+            return
+        r = self.on_host(f"chmod +x {shlex.quote(full)}", timeout=30)
+        if r.returncode:
+            raise self.host_error(r)
+
     # --- safe mode: the sandbox for commands, and where hobkin's own file tools may write
     def setup_safe_mode(self) -> None:
         """Safe mode: check the kernel can sandbox (and that it really does, here), or refuse to start."""
@@ -3815,6 +3826,10 @@ class Agent:
             self.save_state()
             self.log("hobkin", f"vetoed {len(pending)} announced command(s): " +
                      ("; ".join(a["command"] for a in pending.values()) or "nothing was waiting"))
+            mine = [a["command"] for a in pending.values() if a.get("auto")]
+            if mine:                                      # it's expecting a result: say there won't be one
+                self.pending.append(f"[from hobkin: {self.who} sent /veto: what you announced won't run ("
+                                    f"{'; '.join(mine)}). Ask what they'd prefer, or find another way.]")
         elif cmd in ("/approve", "/go"):
             pending = self.state.get("announced") or {}
             delay = float(self.cfg.get("announce_delay") or 0)
@@ -3823,16 +3838,31 @@ class Agent:
             self.save_state()
             what = "; ".join(a["command"] for a in pending.values())
             self.log("hobkin", f"approved {len(pending)} announced command(s): " + (what or "nothing was waiting"))
-            if pending:                                   # it may be waiting out the delay: tell it to go on now
-                self.pending.append(f"{cmd}: approved, go ahead now with what you announced ({what}): run it again "
-                                    "with `announced` set, no need to wait")
+            if any(not a.get("auto") for a in pending.values()):   # waiting out the delay itself: go on now
+                self.pending.append(f"[from hobkin: {self.who} sent {cmd}: approved, go ahead now with what you announced "
+                                    f"({what}): run it again with `announced` set, no need to wait]")
         elif cmd == "/reminders":
             data, _ = self.load_reminders()
             self.log("hobkin", "\n".join(self.reminder_lines(data["items"])) or "no reminders")
         elif cmd == "/status":
-            self.log("hobkin", json.dumps({**{k: self.state.get(k) for k in
-                                              ("status", "model", "context_tokens", "last_input_tokens", "compactions")},
-                                           "drive": self.drive_status()}))
+            st, g, d = self.state, self.state.get("goal") or {}, self.drive_status()
+            used, window = st.get("last_input_tokens") or 0, st.get("context_tokens") or 0
+            lines = [f"{st.get('status') or '?'} on {st.get('model') or '?'}",
+                     f"context: {used:,} of {window:,} tokens" + (f" ({100 * used // window}%)" if window else "")
+                     + f", compacted {st.get('compactions') or 0} times",
+                     f"drive: {'on' if d['on'] else 'off'}" + (f" ({d['pushes']} of {d['max']} pushes; from {d['from']})"
+                                                               if d["on"] else "")]
+            if g.get("open"):
+                left = self.goal_left()
+                lines.append(f"goal: {g['goal']} ({len(g.get('done') or [])} of {len(g['steps'])} done"
+                             + (f"; next {left[0]}. {left[1]}" if left else "") + ")"
+                             + (f"; waiting for {g['waiting']['for']}" if g.get("waiting") else ""))
+            jobs = st.get("jobs") or {}
+            if jobs:
+                lines.append("jobs: " + "; ".join(f"#{n} {clip(j['command'], 60, 0)}" for n, j in jobs.items()))
+            if st.get("announced"):
+                lines.append("announced: " + "; ".join(a["command"] for a in st["announced"].values()))
+            self.log("hobkin", "\n".join(lines))
         elif cmd == "/drive":
             self.set_drive(None)
 
@@ -4208,7 +4238,9 @@ class Agent:
             runs = self.own_tools()[1]
             if name in runs:
                 return self.run_own_tool(runs[name], inp)
-            return f"Unknown tool {name!r}. Tools: {', '.join(list(tools) + list(runs))}.", True
+            why = next((p for p in self.own_tools()[2] if p.startswith(f"tools/{name}:")), "")
+            return f"Unknown tool {name!r}." + (f" {why}." if why else "") + \
+                f" Tools: {', '.join(list(tools) + list(runs))}.", True
         try:
             result = tools[name]()
         except KeyError as e:
@@ -4306,7 +4338,24 @@ class Agent:
                     "HOBKIN_MEMORY": self.p("MEMORY.md"), "HOBKIN_BLOOPERS": self.p("BLOOPERS.md"),
                     "HOBKIN_SELF": os.path.abspath(__file__)})
         env.update(chore_vars(self.cfg))                       # the chores' settings, for their spells and tools
+        if not self.host():
+            env["GIT_CONFIG_GLOBAL"] = self.git_config(env.get("GIT_CONFIG_GLOBAL"))
         return env
+
+    def git_config(self, theirs: str | None) -> str:
+        """A global git config for its commands: a commit identity (hobkin ID), then the real global config included,
+        so an identity set there (or in a repo) wins. On a fresh machine a commit then just works, instead of
+        failing with "Author identity unknown" and the agent writing one into somebody's repo."""
+        home = os.path.expanduser("~")
+        found = [f for f in ([theirs] if theirs else [os.path.join(os.environ.get("XDG_CONFIG_HOME") or
+                 os.path.join(home, ".config"), "git", "config"), os.path.join(home, ".gitconfig")]) if os.path.isfile(f)]
+        text = (f"# written by hobkin for {self.id}'s commands: its identity unless one's set, then your own config\n"
+                f"[user]\n\tname = hobkin {self.id}\n\temail = {self.id}@{socket.gethostname()}.hobkin\n"
+                + "".join(f"[include]\n\tpath = {f}\n" for f in found))
+        path = self.p("gitconfig")
+        if read(path) != text:
+            write_atomic(path, text)
+        return path
 
     def cwd(self):
         if self.host():
@@ -4333,9 +4382,11 @@ class Agent:
         return os.path.normpath(os.path.join(self.cwd(), path))
 
     # --- bash and background jobs: announcing first, running a command, jobs that report back when they finish
-    def announce_check(self, command: str, announced: str | None) -> ToolResult | None:
+    def announce_check(self, command: str, announced: str | None, auto: bool = False) -> ToolResult | None:
         """Outward-facing commands are announced first and run after announce_delay unless vetoed.
-        None: go ahead. Otherwise the (not-run) result to give the agent."""
+        None: go ahead. Otherwise the (not-run) result to give the agent. `auto` (bash): once announced, hobkin runs
+        it itself when the wait is over, as a background job whose result comes back as a message, so the agent
+        needn't come back to run it again."""
         if self.glass:                               # break glass: fully autonomous
             return None
         label = next((name for name, rx in (self.cfg.get("announce_first") or {}).items()
@@ -4347,12 +4398,32 @@ class Agent:
         if key in self.state.get("vetoed", []):
             return (f"Not run: {self.who} vetoed this ({label}). Don't run it; ask what they'd prefer, or find "
                     "another way."), True
+        ran = {k: v for k, v in (self.state.get("announce_ran") or {}).items() if time.time() - v["at"] < 3600}
+        self.state["announce_ran"] = ran
+        if key in ran and announced:
+            return (f"hobkin already ran this for you at {time.strftime('%H:%M:%S', time.localtime(ran[key]['at']))}, "
+                    f"as background job #{ran[key]['job']}: its result came (or comes) as a message. Not run again."), True
         if not announced:
-            return (f"Not run yet: this looks outward-facing ({label}), so announce it first. Post where people will "
-                    f"see it (your work system's chat) what you're about to do and why, then run exactly the same "
-                    f"command again with `announced` set to where you posted. It can run {span_text(delay)} after "
-                    "that, if nobody objects."), True
+            after = ("hobkin runs it for you, in the background, and its result comes back as a message" if auto else
+                     "run exactly the same command again with `announced` set")
+            return (f"Not run yet: this looks outward-facing ({label}), so announce it first. Say what you're about "
+                    f"to do and why where people will see it (your work system's chat, or your reply here if you "
+                    f"have none), and in the same reply run exactly this command again with `announced` set to "
+                    f"where you said it. {span_text(delay)} after that, if nobody objects, {after}."), True
         when = pending.get(key, {}).get("at")
+        if when is None and auto:
+            at = time.time() + delay
+            pending[key] = {"at": time.time(), "where": announced, "label": label, "command": command[:200],
+                            "auto": True, "full": command, "cwd": self.cwd()}
+            self.save_state()
+            self.log("hobkin", f"announced ({label}, in {announced}); hobkin runs it at "
+                     f"{time.strftime('%H:%M:%S', time.localtime(at))} unless {self.who} sends /veto (/approve: now)")
+            return (f"Announced. hobkin runs it for you at {time.strftime('%H:%M:%S', time.localtime(at))} unless "
+                    f"{self.who} objects, as a background job: its result comes back as a message. Don't run it again; "
+                    "carry on with other work, or end your turn."), False
+        if pending.get(key, {}).get("auto"):
+            return (f"Already announced: hobkin runs it for you at "
+                    f"{time.strftime('%H:%M:%S', time.localtime(float(pending[key]['at']) + delay))}. Not run again."), True
         if when is None:
             pending[key] = {"at": time.time(), "where": announced, "label": label, "command": command[:200]}
             self.save_state()
@@ -4368,12 +4439,29 @@ class Agent:
         self.log("hobkin", f"announced in {announced} and nobody objected: running it")
         return None
 
+    def due_announced(self) -> list[str]:
+        """Announced commands whose wait is over (or that were approved): hobkin starts them as background jobs.
+        Nothing to say yet: the job's result is the message."""
+        pending, delay = self.state.get("announced") or {}, float(self.cfg.get("announce_delay") or 0)
+        due = [k for k, a in pending.items() if a.get("auto") and float(a["at"]) + delay <= time.time()]
+        for key in due:
+            a = pending.pop(key)
+            self.log("hobkin", f"announced in {a['where']} and nobody objected: running it")
+            self.log("$", f"(announced, in the background) {a['full']}")
+            text, err = self.start_job(f"cd {shlex.quote(a['cwd'])} && {a['full']}")
+            job = self.state.get("next_job")
+            self.state.setdefault("announce_ran", {})[key] = {"at": time.time(), "job": job}
+            self.save_state()
+            if err:
+                return [f"[from hobkin: what you announced ({a['command']}) couldn't start: {text}]"]
+        return []
+
     def run_bash(self, command: str, timeout: int | None = None, reset: bool = False,
                  background: bool = False, announced: str | None = None) -> ToolResult:
         """Each command is its own bash process, so a hung or crashed one can't take the shell
         with it. The shell still behaves like one that persists: the first runs as a login shell,
         and every command starts from the state the last one left (shell.sh)."""
-        refused = self.hold_check(command) or self.announce_check(command, announced)
+        refused = self.hold_check(command) or self.announce_check(command, announced, auto=True)
         if refused:
             self.log("$", f"(not run) {command}")
             return refused
@@ -5194,6 +5282,9 @@ class Agent:
         self.fs_write(full, content.encode())
         n = content.count("\n") + (0 if content.endswith("\n") or not content else 1)
         note = ""
+        if content.startswith("#!"):                   # a script (an own tool's `run`, say): runnable straight away
+            self.fs_chmod_x(full)
+            note = "\nIt starts with #!, so it's executable."
         if "\n" not in content and "\\n" in content and len(content) > 80:
             note = ("\nNote: the file has no line breaks but contains the characters \\n. "
                     "If you meant new lines, write real line breaks in content.")
@@ -5563,28 +5654,38 @@ class Agent:
             self.greet_wanted = False
             where = GREET_WHERE.format(cwd=self.operator_cwd) if self.operator_cwd else ""
             greet = [GREET.format(who=self.who, stamp=self.stamp(), name=self.id, where=where)]
-        return greet + self.take_due_reminders() + self.finished_jobs() + self.finished_brownies()
+        return greet + self.take_due_reminders() + self.due_announced() + self.finished_jobs() + self.finished_brownies()
 
     def scheduled(self) -> bool:
         """True when the agent has set up its own next wake-up: a reminder, or a job still running.
         Then it's managing itself, and the hot-take, wrap-up and idle nudges stay quiet."""
         mine = [c for c in (self.state.get("brownies") or {}).values() if not c.get("quiet")]   # not housekeeping
-        return bool(self.state.get("jobs")) or bool(mine) or self.next_reminder_in() is not None
+        return bool(self.state.get("jobs")) or bool(mine) or self.next_reminder_in() is not None \
+            or any(a.get("auto") for a in (self.state.get("announced") or {}).values())
 
     # --- nudges: where the [hobkin: ...] hints (texts and detectors: the "nudges" section) get attached
     # Small models skim long instructions but follow a hint at the moment it applies.
     def from_operator(self, text: str, busy: bool = False) -> str:
-        """A message from the operator as the model sees it: who sent it, and the hot-take hint, unless
-        the agent is busy (mid-task) or managing itself (a reminder or job of its own coming)."""
-        self.owe_reply, self.reply_nudged, self.owe_who = True, False, self.who
+        """A message that came in through the FIFO or the queue, as the model sees it. hobkin's own (`[from hobkin:
+        ...]`: a brownie's brief, a chore, an /approve) goes in as it is: nobody's waiting for a reply to it. One
+        from another agent (`[from NAME] ...`, as `hobkin send` marks them) is from that agent, not the operator.
+        A person's gets who sent it and the hot-take hint, unless the agent is busy (mid-task) or managing itself
+        (a reminder or job of its own coming)."""
+        if text.startswith("[from hobkin:"):
+            return text + self.recall(text)
+        m = re.match(r"\[from ([^\]:]{1,64})\] ?", text)
+        who, text = (m.group(1), text[m.end():]) if m else (self.who, text)
+        self.owe_reply, self.reply_nudged, self.owe_who = True, False, who
         g = self.state.get("goal") or {}
         kept = f"\n{GOAL_KEPT.format(goal=g['goal'])}" if g.get("open") else ""
         recalled = self.recall(text)
         if busy:
-            return (f"[message from {self.who}, {self.stamp()}, while you were working: answer it in your next "
+            return (f"[message from {who}, {self.stamp()}, while you were working: answer it in your next "
                     f"reply, then carry on]\n{text}{kept}{recalled}")
         hint = "" if self.scheduled() else f"\n{HOT_TAKE if self.has_work_system() else HOT_TAKE_CHAT}"
-        return (f"[message from {self.who}, {self.stamp()}: they're talking with you now. Answer them in your reply]"
+        reply = (f"Answer them in your reply" if not m else
+                 f"Your reply here isn't sent to them: answer with `python3 $HOBKIN_SELF send {who} \"...\"`")
+        return (f"[message from {who}, {self.stamp()}: they're talking with you now. {reply}]"
                 f"\n{text}{hint}{kept}{recalled}")
 
     def has_work_system(self) -> bool:
@@ -6704,7 +6805,7 @@ class Agent:
                 self.answer_requests()
                 if self.compact_requested and not self.working:
                     self.compact_requested = False
-                    self.compact("requested")
+                    self.compact("requested", idle=True)          # between tasks: nothing to wake it for
                 due = self.due_events()
                 board = self.take_board(busy=self.working)
                 if due or self.pending or board:
@@ -6756,8 +6857,8 @@ class Agent:
                 wait = max(0.0, idle_since + every - time.time()) if prompt else every if quiet else 3600
                 self.next_idle_prompt = idle_since + every if prompt else None
                 nxt = self.next_reminder_in()
-                if self.state.get("jobs") or self.state.get("brownies"):
-                    nxt = min(nxt, 1.0) if nxt is not None else 1.0   # look for finished jobs and brownies every second
+                if self.state.get("jobs") or self.state.get("brownies") or self.state.get("announced"):
+                    nxt = min(nxt, 1.0) if nxt is not None else 1.0   # finished jobs, brownies, due announcements
                 self.poll_input(min(wait, nxt) if nxt is not None else wait)
                 if prompt and not self.pending and not self.paused and time.time() - idle_since >= every:
                     self.log("tidy", "idle prompt")
@@ -6787,7 +6888,14 @@ class Agent:
 # ---- harness: hobkin's own tools and pushes for an agent another harness runs (`hobkin mcp ID`)
 
 # What the harness's agent gets over MCP: the tools a coding harness (Claude Code) doesn't have
-HARNESS_TOOLS = ("goal", "remind", "reminders")
+HARNESS_TOOLS = ("goal", "remind", "reminders", "brownie", "say")
+# Said in the agent's own voice, in `out`: a reply that can't get lost (some harnesses drop the text that comes
+# with tool calls when a message arrives mid-turn), and what the chat shows as its words
+SAY_TOOL = {"name": "say", "description": (
+    "Say something to the people watching your log and chat, as your own words: answer a message that arrived while "
+    "you were working, or post a short update, without ending your turn. Your reply text works too; this can't get "
+    "lost on the way."), "input_schema": {"type": "object", "properties": {"text": {"type": "string"}},
+                                          "required": ["text"]}}
 # The state.json keys these tools own; the harness owns the rest (each side rewrites only its own)
 HARNESS_STATE_KEYS = ("goal", "drive", "guided", "notify_times")
 HARNESS_INSTRUCTIONS = """hobkin's own tools, for an agent whose loop is another harness's. hobkin keeps your goal and \
@@ -6798,12 +6906,16 @@ steps. Tick each step as you finish it (`{{"done": [N]}}`). If you stop with ste
 carry on (once; under /drive, every time, up to a cap). Something new mid-goal: add a `subgoal` or `revise` the steps, \
 don't drop the goal. Truly waiting on someone: `{{"waiting": "what for"}}`, and hobkin stops pushing.
 - **remind** wakes you later with a message (in 10m, at 14:30, every 1h); **reminders** lists or cancels them.
+- **brownie** hands a self-contained job to a helper agent on hobkin's brownie model; its report comes back as a \
+message.
+- **say** puts your words in the chat now, mid-turn: answer a message that came in while you work with it.
 Messages from hobkin arrive as messages from "hobkin" or "reminder"."""
 
 
 class _HarnessModel:
     """Stands in for Model: the harness picks and runs the model, so hobkin's per-model settings are empty."""
     cfg: dict = {}
+    name = ""                                         # brownies go on the brownie model (brownie_model) instead
 
     @staticmethod
     def describe() -> str:
@@ -6877,13 +6989,29 @@ class HarnessHost(Agent):
                 self.state = disk
                 for text in self.take_due_reminders():
                     self.deliver("reminder", text)
+                for text in self.finished_brownies():
+                    self.deliver("hobkin", text)
                 if was == "working" and disk.get("status") == "idle":
                     self.turn_ended(str(disk.get("last_from") or ""))
                 was = disk.get("status")
 
     def mcp_tools(self) -> list[dict]:
-        return [{"name": t["name"], "description": t["description"], "inputSchema": t["input_schema"]}
-                for t in TOOLS if t["name"] in HARNESS_TOOLS]
+        out = []
+        for t in TOOLS + [SAY_TOOL]:
+            if t["name"] in HARNESS_TOOLS:
+                schema = json.loads(json.dumps(t["input_schema"]))
+                if t["name"] == "brownie":            # no fork: the conversation is the harness's, not hobkin's
+                    schema["properties"].pop("fork", None)
+                out.append({"name": t["name"], "description": t["description"], "inputSchema": schema})
+        return out
+
+    def run_tool(self, name: str, inp: dict) -> ToolResult:
+        if name == "say":
+            super().log("agent", str(inp.get("text") or ""))
+            return "Said.", False
+        if name == "brownie":
+            inp = {**inp, "fork": False, "wait": False}  # waiting would hold the harness's tool call: it reports back
+        return super().run_tool(name, inp)
 
     def mcp_answer(self, req: dict) -> dict | None:
         """One JSON-RPC request's reply (None for a notification)."""

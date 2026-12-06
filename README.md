@@ -182,6 +182,7 @@ tmux, or a systemd user service.
 | `state.json` | Model, context window (and where that number came from), status, pid, compaction count. |
 | `work/` | Its working directory. `work/tools/` holds tools it made itself (see "Its tools"); in break-glass mode, `work/incident-*.md` is the incident's timeline. |
 | `reminders.json` | Its reminders (when, message, repeat). Readable and editable by hand. |
+| `gitconfig` | Its commands' global git config (`GIT_CONFIG_GLOBAL`): a commit identity, `hobkin ID <ID@host.hobkin>`, then your own global config included, so an identity set there or in a repo wins. A commit on a fresh machine just works, rather than failing with "Author identity unknown" and the agent writing an identity into somebody's repo. Rewritten as needed. |
 | `shell.sh` | Its shell's saved state (folder, variables, functions, aliases), restored before each command. Secrets are never saved here. |
 | `secrets.env` | Optional `KEY=value` lines, set as environment variables in its shell (never put in its context). |
 | `config.json` | Optional per-agent settings over the shared ones. |
@@ -511,6 +512,8 @@ default; the agent can ask for any longer timeout on a command),
 - **`write_file`** writes a whole file. **`edit_file`** replaces one exact piece
   of text. The text goes in as is, with no shell quoting, which is where smaller
   models most often go wrong.
+  - A file that starts with `#!` is made executable as it's written: a script (or
+    an own tool's `run`) runs straight away, with no `chmod` round trip.
   - Errors are written to help: "appears 2 times (lines 3, 5)", or the closest
     matching lines when the text isn't found.
   - Line numbers pasted from `read_file` are stripped automatically, and
@@ -668,15 +671,17 @@ Commands whose effects leave the machine are announced before they run:
 - **What counts** (`announce_first` in config, a name and a regex each): force
   pushes, pushes to main, publishing packages, releases, image pushes,
   infrastructure changes, cloud deletions, and sending email or webhook messages.
-- **The first try isn't run.** hobkin tells the agent to post what it's about to
-  do and why where people will see it, then run the same command again with
-  `announced` set.
-- **Then it waits** `announce_delay` (2 minutes), long enough for someone to
-  object in chat. After that, the same command runs.
-- **To stop it,** send `/veto`, which blocks everything waiting. Or just object
-  where it posted: the agent is told to check before it runs the command.
-- **To let it go now,** send `/approve` (or `/go`): everything waiting may run at
-  once, and the agent's told to go ahead.
+- **The first try isn't run.** hobkin tells the agent to say what it's about to
+  do and why where people will see it (its work system's chat, or its reply),
+  and in the same reply run the command again with `announced` set.
+- **Then hobkin waits** `announce_delay` (2 minutes), long enough for someone to
+  object, and runs it itself, in the background: the agent gets the result as a
+  message, like a background job's, and works on meanwhile. (In a `session` or
+  a `pane`, the agent runs it again itself once the wait is over.)
+- **To stop it,** send `/veto`, which blocks everything waiting, and the agent's
+  told it won't run.
+- **To let it go now,** send `/approve` (or `/go`): everything waiting runs at
+  once.
 
 Everything else, anything inside the box, needs no announcement.
 
@@ -1022,9 +1027,11 @@ hobkin's own tools:
 
 is an MCP server on stdin/stdout for the harness to start (Claude Code: `--mcp-config`). It serves `goal`,
 `remind` and `reminders`, kept in the agent's folder as for any hobkin (the goal in `state.json`,
-`reminders.json`), and makes the pushes hobkin's loop would: when the harness's turn ends (its `state.json`
+`reminders.json`); `brownie` (on the brownie model, reporting back as a message; no forks: the conversation
+is the harness's); and `say`, which puts the agent's words in `out` mid-turn (some harnesses drop the text that
+comes with tool calls when a message arrives mid-turn; a tool call can't get lost). It makes the pushes hobkin's loop would: when the harness's turn ends (its `state.json`
 `status` goes from `working` to `idle`) with steps left, a carry-on (once per turn someone else started, or every
-time under drive, up to `drive_max_pushes`), and reminders as they come due. They go into the agent's `queue` as
+time under drive, up to `drive_max_pushes`), reminders as they come due, and brownies' reports. They go into the agent's `queue` as
 `[from hobkin]` and `[from reminder]` messages. The harness writes `out` and the rest of `state.json`; hobkin
 writes only `goal`, `drive`, `guided` and `notify_times`, so `hobkin list`, `chat` and `watch` show the goal as
 usual.

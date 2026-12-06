@@ -708,26 +708,34 @@ try:
     say(d, "run: echo launch-rockets now"); wait_for(d, "this looks outward-facing (test rockets)", file="context.jsonl")
     check("[announce] not run until announced", "launch-rockets now\n" not in "".join(
         r for r in [json.dumps(m) for m in ctx(d)] if "tool_result" in r))
-    tool("bash", {"command": "echo launch-rockets now", "announced": "chat with frank"}, "Announced. It can run from")
-    tool("bash", {"command": "echo launch-rockets now", "announced": "chat with frank"}, "Not yet: it can run from")
-    time.sleep(2.5)
-    tool("bash", {"command": "echo launch-rockets now", "announced": "chat with frank"}, "launch-rockets now\\n\\n[exit code 0")
-    check("[announce] runs after the delay with no objection", "nobody objected: running it" in open(d + "/out").read())
-    tool("bash", {"command": "echo launch-rockets twice", "announced": "chat"}, "Announced. It can run from")
+    tool("bash", {"command": "echo launch-rockets now", "announced": "chat with frank"}, "Announced. hobkin runs it for you at")
+    tool("bash", {"command": "echo launch-rockets now", "announced": "chat with frank"}, "Already announced: hobkin runs it")
+    wait_for(d, "Background job #1 finished", file="context.jsonl", t=20)
+    ran = [json.dumps(m) for m in ctx(d) if "Background job" in json.dumps(m) and "launch-rockets now" in json.dumps(m)]
+    check("[announce] hobkin runs it itself after the delay with no objection, and the result comes as a job's message",
+          "nobody objected: running it" in open(d + "/out").read() and ran, open(d + "/out").read()[-600:])
+    wait_for(d, "agent> echo: [Background job", t=20)                 # it's had the result: now ask again
+    tool("bash", {"command": "echo launch-rockets now", "announced": "chat with frank"}, "hobkin already ran this for you")
+    check("[announce] asked again after it ran: not run twice", True)
+    tool("bash", {"command": "echo launch-rockets twice", "announced": "chat"}, "Announced. hobkin runs it for you at")
     say(d, "/veto"); wait_for(d, "vetoed 1 announced command"); time.sleep(2.5)
+    wait_for(d, "what you announced won't run", file="context.jsonl")
     tool("bash", {"command": "echo launch-rockets twice", "announced": "chat"}, "vetoed this (test rockets)")
-    check("[announce] /veto stops it", True)
+    check("[announce] /veto stops it, and the agent's told", "Background job" not in "".join(
+        json.dumps(m) for m in ctx(d) if "launch-rockets twice" in json.dumps(m) and "Background" in json.dumps(m)))
     json.dump({"announce_delay": 60}, open(d + "/config.json", "w"))    # a long wait: only /approve can cut it short
     ups = open(d + "/out").read().count(" up: ")
     say(d, "/restart")
     for _ in range(100):
         if open(d + "/out").read().count(" up: ") > ups: break
         time.sleep(0.1)
-    tool("bash", {"command": "echo launch-rockets thrice", "announced": "chat"}, "Announced. It can run from")
+    tool("bash", {"command": "echo launch-rockets thrice", "announced": "chat"}, "Announced. hobkin runs it for you at")
     say(d, "/approve"); wait_for(d, "approved 1 announced command")
-    tool("bash", {"command": "echo launch-rockets thrice", "announced": "chat"}, "launch-rockets thrice\\n\\n[exit code 0")
-    check("[announce] /approve lets it run now, without waiting out the delay; the agent's told to go ahead",
-          "approved, go ahead now" in open(d + "/context.jsonl").read())
+    for _ in range(200):
+        thrice = any("Background job" in json.dumps(m) and "launch-rockets thrice" in json.dumps(m) for m in ctx(d))
+        if thrice: break
+        time.sleep(0.1)
+    check("[announce] /approve runs it now, without waiting out the delay", thrice, open(d + "/out").read()[-600:])
     p.send_signal(signal.SIGTERM); p.wait(10)
 
     # daily budget: one last turn to say so, then paused
@@ -2215,7 +2223,7 @@ try:
     check("[drive] a message ends the wait, and the pushing starts again", ok and "waiting" not in st_of(d)["goal"], st_of(d).get("goal"))
     r = subprocess.run([sys.executable, HOB, "chat", aid], input="/status\n", env={**os.environ, "HOBKIN_HOME": h},
                        capture_output=True, text=True, timeout=30)
-    check("[drive] /status says whether it's driving, and why", '"drive": {"on": true' in r.stdout and "the model's config" in r.stdout, r.stdout[-400:])
+    check("[drive] /status says whether it's driving, and why", "drive: on" in r.stdout and "the model's config" in r.stdout, r.stdout[-400:])
     p.send_signal(signal.SIGTERM); p.wait(10)
 
     # --- free mode (the default outside these tests): no rails, room made gently, forks, the guided switch, rate limits
@@ -2313,6 +2321,30 @@ try:
         check("[pane] a pane that isn't there is refused at once", until(lambda: "No pane '%9999'" in ctxt(d), 15))
         p.send_signal(signal.SIGTERM); p.wait(10)
         subprocess.run(["tmux", "kill-session", "-t", "hobkin-test-pane"])
+    # friction found playing the model (0.8.3): hobkin's own messages aren't a person's, scripts run, idle /compact
+    p, a, d = start(free_home("friction"), GIT_CONFIG_GLOBAL="/nonexistent")   # no identity of its own here
+    with open(d + "/queue", "a") as f:
+        f.write(json.dumps("[from hobkin: a chore for you: dust the shelves]") + "\n")
+    check("[framing] hobkin's own message goes in as it is: no operator label, no hot take, no reply owed",
+          until(lambda: "dust the shelves" in ctxt(d), 15) and "message from operator" not in
+          [l for l in ctxt(d).splitlines() if "dust the shelves" in l][0], ctxt(d)[-400:])
+    subprocess.run([sys.executable, HOB, "send", a, "how's it going?"], env={**os.environ, "HOBKIN_HOME": os.path.dirname(d),
+                   "HOBKIN_ID": "bob"}, capture_output=True)
+    check("[framing] another hobkin's message is from it, with how to answer it",
+          until(lambda: "[message from bob" in ctxt(d), 15) and "send bob" in ctxt(d), ctxt(d)[-400:])
+    say(d, 'call: write_file {"path": "tools/hi/run", "content": "#!/bin/sh\\necho hi\\n"}')
+    check("[write_file] a file that starts with #! is made executable",
+          until(lambda: os.path.exists(d + "/work/tools/hi/run") and os.access(d + "/work/tools/hi/run", os.X_OK), 15))
+    say(d, 'run: git config user.name; git config user.email')
+    check("[git] commands get a commit identity when none is set (a real one would win)",
+          until(lambda: f"hobkin {a}" in ctxt(d), 15), ctxt(d)[-300:])
+    n = len(ctx(d)); say(d, "/compact"); wait_for(d, "compacted; note")
+    time.sleep(2)
+    check("[compact] an idle /compact doesn't wake the model", ctx(d)[-1]["role"] == "user"
+          and "nothing in progress" in json.dumps(ctx(d)[-1]), json.dumps(ctx(d)[-1])[:300])
+    say(d, "/status"); wait_for(d, "context:")
+    check("[status] /status reads as words", "drive: off" in outt(d), outt(d)[-300:])
+    p.send_signal(signal.SIGTERM); p.wait(10)
     # hobkin mcp: the goal and reminders for another harness's agent, and its pushes (Claude Code, say)
     h = os.path.join(BASE, "harness"); d = os.path.join(h, "kin"); os.makedirs(d)
     json.dump({"status": "idle", "session": "s1"}, open(d + "/state.json", "w"))
@@ -2326,7 +2358,7 @@ try:
     set_ = rpc(3, "tools/call", {"name": "goal", "arguments": {"goal": "G", "what_would": "w", "steps": ["a", "b"]}})["result"]
     st = json.load(open(d + "/state.json"))
     check("[mcp] the goal and reminder tools, served over MCP; the goal lands in state.json beside the harness's keys",
-          init["serverInfo"]["name"] == "hobkin" and "goal" in init["instructions"] and names == ["remind", "reminders", "goal"]
+          init["serverInfo"]["name"] == "hobkin" and "goal" in init["instructions"] and names == ["remind", "reminders", "goal", "brownie", "say"]
           and not set_["isError"] and st["goal"]["steps"] == ["a", "b"] and st["session"] == "s1", (names, set_, st))
     json.dump({**st, "status": "working", "last_from": "operator"}, open(d + "/state.json", "w")); time.sleep(1.5)
     json.dump({**json.load(open(d + "/state.json")), "status": "idle"}, open(d + "/state.json", "w"))
@@ -2337,6 +2369,8 @@ try:
           until(lambda: "[from reminder]" in read_or_empty(d + "/queue") and "look again" in read_or_empty(d + "/queue"), 10))
     done = rpc(5, "tools/call", {"name": "goal", "arguments": {"done": [1, 2]}})["result"]
     check("[mcp] ticking every step closes the goal", not json.load(open(d + "/state.json"))["goal"]["open"], done)
+    said = rpc(6, "tools/call", {"name": "say", "arguments": {"text": "an answer mid-turn"}})["result"]
+    check("[mcp] say puts the agent's words in its log", not said["isError"] and "agent> an answer mid-turn" in read_or_empty(d + "/out"))
     mp.kill()
     check("no invalid requests at all", "INVALID" not in open(LOG).read(), [l for l in open(LOG) if "INVALID" in l][:3])
 finally:
