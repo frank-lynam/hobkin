@@ -2313,6 +2313,31 @@ try:
         check("[pane] a pane that isn't there is refused at once", until(lambda: "No pane '%9999'" in ctxt(d), 15))
         p.send_signal(signal.SIGTERM); p.wait(10)
         subprocess.run(["tmux", "kill-session", "-t", "hobkin-test-pane"])
+    # hobkin mcp: the goal and reminders for another harness's agent, and its pushes (Claude Code, say)
+    h = os.path.join(BASE, "harness"); d = os.path.join(h, "kin"); os.makedirs(d)
+    json.dump({"status": "idle", "session": "s1"}, open(d + "/state.json", "w"))
+    mp = subprocess.Popen([sys.executable, HOB, "mcp", "kin"], env={**os.environ, "HOBKIN_HOME": h}, text=True,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE); procs.append(mp)
+    def rpc(i, method, params=None):
+        mp.stdin.write(json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params or {}}) + "\n"); mp.stdin.flush()
+        return json.loads(mp.stdout.readline())
+    init = rpc(1, "initialize", {"protocolVersion": "2025-06-18"})["result"]
+    names = [t["name"] for t in rpc(2, "tools/list")["result"]["tools"]]
+    set_ = rpc(3, "tools/call", {"name": "goal", "arguments": {"goal": "G", "what_would": "w", "steps": ["a", "b"]}})["result"]
+    st = json.load(open(d + "/state.json"))
+    check("[mcp] the goal and reminder tools, served over MCP; the goal lands in state.json beside the harness's keys",
+          init["serverInfo"]["name"] == "hobkin" and "goal" in init["instructions"] and names == ["remind", "reminders", "goal"]
+          and not set_["isError"] and st["goal"]["steps"] == ["a", "b"] and st["session"] == "s1", (names, set_, st))
+    json.dump({**st, "status": "working", "last_from": "operator"}, open(d + "/state.json", "w")); time.sleep(1.5)
+    json.dump({**json.load(open(d + "/state.json")), "status": "idle"}, open(d + "/state.json", "w"))
+    check("[mcp] a turn that ends with steps left gets hobkin's carry-on in the queue",
+          until(lambda: "[from hobkin] [hobkin: you stopped" in read_or_empty(d + "/queue"), 10), read_or_empty(d + "/queue"))
+    rpc(4, "tools/call", {"name": "remind", "arguments": {"message": "look again", "in": "1s"}})
+    check("[mcp] a reminder that comes due goes into the queue",
+          until(lambda: "[from reminder]" in read_or_empty(d + "/queue") and "look again" in read_or_empty(d + "/queue"), 10))
+    done = rpc(5, "tools/call", {"name": "goal", "arguments": {"done": [1, 2]}})["result"]
+    check("[mcp] ticking every step closes the goal", not json.load(open(d + "/state.json"))["goal"]["open"], done)
+    mp.kill()
     check("no invalid requests at all", "INVALID" not in open(LOG).read(), [l for l in open(LOG) if "INVALID" in l][:3])
 finally:
     for p in procs:

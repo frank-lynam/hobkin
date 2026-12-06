@@ -36,6 +36,8 @@ agents:
   hobkin models [NAME | URL [KEY]]   the models an API offers (default: your model's)
   hobkin service add ID     run it as a systemd user service (now and at boot)
   hobkin service remove ID  stop it and take it off boot
+  hobkin mcp ID             hobkin's goal and reminders, over MCP, for an agent another harness
+                            runs in hobkin's folder (Claude Code, say)
 
 incidents:
   hobkin breakglass ID "what's wrong" [--for 2h] [--budget $]   it acts fully on its own
@@ -137,6 +139,7 @@ import urllib.request
 #                 the front desk, tools, bash and jobs, sessions, brownies, the field lore and housekeeping, auto-stash,
 #                 files, the goal, reminders, nudges, the web,
 #                 the model, compaction, the loop
+#   harness       `hobkin mcp ID`: hobkin's goal and reminder tools, and its pushes, for an agent another harness runs
 #   service       systemd user services
 #   command line  send, the banner (the agent's antler), chat (the terminal), stash, list, the watch screen, models and setup, purge, breakglass, main
 
@@ -6781,6 +6784,145 @@ class Agent:
                     self.autostash(wait=True)            # a clean stop: stashed on the way out
 
 
+# ---- harness: hobkin's own tools and pushes for an agent another harness runs (`hobkin mcp ID`)
+
+# What the harness's agent gets over MCP: the tools a coding harness (Claude Code) doesn't have
+HARNESS_TOOLS = ("goal", "remind", "reminders")
+# The state.json keys these tools own; the harness owns the rest (each side rewrites only its own)
+HARNESS_STATE_KEYS = ("goal", "drive", "guided", "notify_times")
+HARNESS_INSTRUCTIONS = """hobkin's own tools, for an agent whose loop is another harness's. hobkin keeps your goal and \
+reminders in your agent folder ({dir}), shows them to whoever's watching, and pushes you on the way it pushes its own \
+agents:
+- **goal** is for big or long work (small jobs don't need one): what done looks like, how you'll check it, and small \
+steps. Tick each step as you finish it (`{{"done": [N]}}`). If you stop with steps left, hobkin sends you a message to \
+carry on (once; under /drive, every time, up to a cap). Something new mid-goal: add a `subgoal` or `revise` the steps, \
+don't drop the goal. Truly waiting on someone: `{{"waiting": "what for"}}`, and hobkin stops pushing.
+- **remind** wakes you later with a message (in 10m, at 14:30, every 1h); **reminders** lists or cancels them.
+Messages from hobkin arrive as messages from "hobkin" or "reminder"."""
+
+
+class _HarnessModel:
+    """Stands in for Model: the harness picks and runs the model, so hobkin's per-model settings are empty."""
+    cfg: dict = {}
+
+    @staticmethod
+    def describe() -> str:
+        return "the harness's model"
+
+
+class HarnessHost(Agent):
+    """An agent in hobkin's folder (`in`, `queue`, `out`, state.json) whose loop belongs to another harness, such as
+    Claude Code run in a hobkin folder by a wrapper. The harness holds the lock, runs the model and its own tools, and writes `out` and
+    state.json; this serves hobkin's own tools to it over MCP (JSON-RPC on stdin/stdout) and makes the pushes hobkin's
+    loop would make: carry on (or drive) when it goes idle with its goal unfinished, and reminders as they come due.
+    Those arrive in its queue file as `[from hobkin]` and `[from reminder]` messages. The harness's state.json
+    `status` ("working", then "idle" when a turn ends) and `last_from` (who started the turn) are what it reads."""
+
+    def __init__(self, agent_id):
+        super().__init__(agent_id)
+        self.cfg = load_config(self.dir)
+        self.model = _HarnessModel()
+        self.who = operator_label(self.cfg)
+        self.state = self.load_state()
+        self.lore, self.tmux = None, None             # run_tool asks; the harness has its own memory and terminal
+        self.mutex = threading.Lock()                 # the MCP calls and the watcher both change the state
+
+    def save_state(self, status=None):
+        """Only this side's keys, onto what's on disk now: the harness keeps writing the rest."""
+        disk = read_json(self.p("state.json"), {})
+        for k in HARNESS_STATE_KEYS:
+            if k in self.state:
+                disk[k] = self.state[k]
+            else:
+                disk.pop(k, None)
+        write_json(self.p("state.json"), disk)
+
+    def log(self, who, text):
+        if who != "reminder":                         # the harness logs the reminder when it takes it in
+            super().log(who, text)
+
+    def deliver(self, who: str, text: str) -> None:
+        """A message for the harness's agent, in the offline queue (the harness drains it, running or not)."""
+        with open(self.p("queue"), "a", encoding="utf-8") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            f.write(json.dumps(f"[from {who}] {text}") + "\n")
+
+    def turn_ended(self, last_from: str) -> None:
+        """It stopped with steps left: carry on, once per turn someone else started; under drive, every time (capped)."""
+        left = self.goal_left()
+        if not left or self.scheduled():
+            return
+        if not self.driving():
+            if last_from != "hobkin":
+                self.deliver("hobkin", KEEP_GOING.format(n=left[0], step=left[1]))
+            return
+        d = self.state.setdefault("drive", {})
+        cap = int(self.cfg.get("drive_max_pushes") or 30)
+        if d.get("pushes", 0) >= cap:
+            super().log("hobkin", f"drive: pushed {cap} times and the goal still isn't done; stopping here")
+            self.drive_finished(f"gave up after {cap} pushes")
+            d.update(pushes=0)
+        else:
+            d["pushes"] = d.get("pushes", 0) + 1
+            self.deliver("hobkin", DRIVE.format(n=left[0], step=left[1], left=cap - d["pushes"]))
+        self.save_state()
+
+    def watch(self, every: float = 1.0) -> None:
+        """The pushes: due reminders, and a turn's end (status going from working to idle)."""
+        was = None
+        while True:
+            time.sleep(every)
+            with self.mutex:
+                disk = read_json(self.p("state.json"), {})
+                self.state = disk
+                for text in self.take_due_reminders():
+                    self.deliver("reminder", text)
+                if was == "working" and disk.get("status") == "idle":
+                    self.turn_ended(str(disk.get("last_from") or ""))
+                was = disk.get("status")
+
+    def mcp_tools(self) -> list[dict]:
+        return [{"name": t["name"], "description": t["description"], "inputSchema": t["input_schema"]}
+                for t in TOOLS if t["name"] in HARNESS_TOOLS]
+
+    def mcp_answer(self, req: dict) -> dict | None:
+        """One JSON-RPC request's reply (None for a notification)."""
+        method, rid, params = req.get("method"), req.get("id"), req.get("params") or {}
+        if rid is None:
+            return None
+        if method == "initialize":
+            result = {"protocolVersion": params.get("protocolVersion") or "2025-06-18",
+                      "capabilities": {"tools": {}}, "serverInfo": {"name": "hobkin", "version": __version__},
+                      "instructions": HARNESS_INSTRUCTIONS.format(dir=self.dir)}
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            result = {"tools": self.mcp_tools()}
+        elif method == "tools/call" and params.get("name") in HARNESS_TOOLS:
+            with self.mutex:
+                self.state = self.load_state()
+                try:
+                    text, err = self.run_tool(params["name"], params.get("arguments") or {})
+                except Exception as e:                # a bug here must not take the harness's tools down
+                    text, err = f"hobkin's {params['name']} failed: {type(e).__name__}: {e}", True
+            result = {"content": [{"type": "text", "text": result_text(text)}], "isError": bool(err)}
+        else:
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"no method {method}"}}
+        return {"jsonrpc": "2.0", "id": rid, "result": result}
+
+    def serve_mcp(self) -> None:
+        threading.Thread(target=self.watch, daemon=True).start()
+        for line in sys.stdin:
+            try:
+                req = json.loads(line)
+            except ValueError:
+                continue
+            reply = self.mcp_answer(req) if isinstance(req, dict) else None
+            if reply:
+                sys.stdout.write(json.dumps(reply) + "\n")
+                sys.stdout.flush()
+
+
 # ---- service: systemd user services
 
 SERVICE_UNIT = """[Unit]
@@ -8639,6 +8781,10 @@ def main(argv):
         if show not in CHAT_LEVELS:
             sys.exit(f"hobkin: --show is one of {', '.join(CHAT_LEVELS)}")
         return cmd_chat(pos[0] if pos else pick_chat_agent(), level=CHAT_LEVELS.index(show))
+    if argv[:1] == ["mcp"]:
+        if len(argv) != 2:
+            sys.exit("usage: hobkin mcp ID   (an MCP server on stdin/stdout, for another harness's agent)")
+        return HarnessHost(valid_id(argv[1])).serve_mcp()
     if argv[:1] == ["send"]:
         if len(argv) < 3:
             sys.exit("usage: hobkin send ID TEXT")

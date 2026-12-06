@@ -1013,6 +1013,22 @@ then its own text.
 - `reminders.json` is a plain file: read it, edit it, or delete entries. The
   agent's current reminders are also listed in its system prompt.
 
+## Another harness's agent: `hobkin mcp`
+
+An agent whose loop is another harness's (a wrapper that runs Claude Code in a hobkin folder, say) can still get
+hobkin's own tools:
+
+    hobkin mcp ID
+
+is an MCP server on stdin/stdout for the harness to start (Claude Code: `--mcp-config`). It serves `goal`,
+`remind` and `reminders`, kept in the agent's folder as for any hobkin (the goal in `state.json`,
+`reminders.json`), and makes the pushes hobkin's loop would: when the harness's turn ends (its `state.json`
+`status` goes from `working` to `idle`) with steps left, a carry-on (once per turn someone else started, or every
+time under drive, up to `drive_max_pushes`), and reminders as they come due. They go into the agent's `queue` as
+`[from hobkin]` and `[from reminder]` messages. The harness writes `out` and the rest of `state.json`; hobkin
+writes only `goal`, `drive`, `guided` and `notify_times`, so `hobkin list`, `chat` and `watch` show the goal as
+usual.
+
 ## Removing everything
 
     hobkin purge           # asks you to type "purge" first; --yes skips that
