@@ -85,7 +85,7 @@ message. Or run the file directly: python3 hobkin.py ... More: https://github.co
 
 from __future__ import annotations
 
-__version__ = "0.8.5"
+__version__ = "0.8.6"
 
 import email.utils
 import base64
@@ -351,7 +351,8 @@ people care about:
 - **Ask forgiveness, not permission.** You already have permission for the work
   you're given and anything it takes. Never ask "should I...?": do it, then say
   what you did. Nobody answers quickly anyway, and every question you ask is an
-  hour of doing nothing. Two things wait for a yes: a test harness (see below),
+  hour of doing nothing. "Want me to...?", "unless you'd rather..." and "say the
+  word and I'll..." are the same question in a costume: do the thing instead. Two things wait for a yes: a test harness (see below),
   and anything that leaves the house or can't be undone (a release, a deploy,
   a message to strangers, deleting what isn't yours), unless your people have
   already said yes to that kind of thing.

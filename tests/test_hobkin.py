@@ -9,6 +9,9 @@ Each block of checks is a section (a function below, marked @section). A section
 from another's agent (the s1 setup and its lore, say), it names that section in needs=, and --only runs that first.
 """
 import argparse, inspect, json, os, types, re, select, urllib.request, subprocess, sys, time, shutil, signal, tempfile
+# Run from inside an agent (a hobkin or claudekin shell), these would leak in: the test agents would think they're it
+for _k in [k for k in os.environ if k.startswith(("HOBKIN_", "CLAUDEKIN_"))]:
+    del os.environ[_k]
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOB = os.path.join(HERE, "..", "hobkin.py")
 sys.path.insert(0, os.path.join(HERE, ".."))          # `import hobkin` in the sections that look inside it
@@ -2731,6 +2734,17 @@ def sec_mcp():
     check("[mcp] any tool: a field it doesn't know is an error naming the fields it has, and nothing is done",
           odd["isError"] and "no field colour" in odd["content"][0]["text"] and "message (required)" in odd["content"][0]["text"]
           and "soon" not in read_or_empty(d + "/reminders.json"), odd)
+    # remind when: a watch fires with the command's output the first time it succeeds; one that never does gives up,
+    # waking it too (a watch never goes quiet)
+    flag = os.path.join(d, "flag")
+    rpc(9, "tools/call", {"name": "remind", "arguments": {"message": "the flag is up", "when": f"test -f {flag} && echo flag says hi", "every": "10s"}})
+    rpc(10, "tools/call", {"name": "remind", "arguments": {"message": "never mind", "when": "echo still no; false", "every": "10s", "in": "1s"}})
+    tooquick = rpc(11, "tools/call", {"name": "remind", "arguments": {"message": "x", "when": "true", "every": "2s"}})["result"]
+    open(flag, "w").close()
+    q = lambda: read_or_empty(d + "/queue")
+    check("[mcp] remind when: fires with the command's output once it succeeds; gives up on time with the last output; checks no faster than 10s",
+          until(lambda: "flag says hi" in q() and "gave up" in q(), 30) and "the flag is up" in q() and "still no" in q()
+          and tooquick["isError"] and "10s" in tooquick["content"][0]["text"], [q()[-600:], tooquick])
     mp.kill()
 
 
