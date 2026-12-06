@@ -2342,6 +2342,10 @@ try:
     time.sleep(2)
     check("[compact] an idle /compact doesn't wake the model", ctx(d)[-1]["role"] == "user"
           and "nothing in progress" in json.dumps(ctx(d)[-1]), json.dumps(ctx(d)[-1])[:300])
+    sysp = json.loads(open(d + "/context.jsonl").readline())["content"]
+    check("[prompt] hobkin's tool guide is in the prompt once, from the code; AGENTS.md is the persona",
+          sysp.count("# Your tools, and what they're good for") == 1 and "# How you are" in sysp
+          and "what they're good for" not in open(os.path.dirname(d) + "/_shared/AGENTS.md").read())
     say(d, "/status"); wait_for(d, "context:")
     check("[status] /status reads as words", "drive: off" in outt(d), outt(d)[-300:])
     p.send_signal(signal.SIGTERM); p.wait(10)
@@ -2370,6 +2374,11 @@ try:
     done = rpc(5, "tools/call", {"name": "goal", "arguments": {"done": [1, 2]}})["result"]
     check("[mcp] ticking every step closes the goal", not json.load(open(d + "/state.json"))["goal"]["open"], done)
     said = rpc(6, "tools/call", {"name": "say", "arguments": {"text": "an answer mid-turn"}})["result"]
+    persona = subprocess.run([sys.executable, HOB, "persona", "kin"], env={**os.environ, "HOBKIN_HOME": h},
+                             capture_output=True, text=True).stdout
+    check("[persona] hobkin persona: how a hobkin is, for another harness, without hobkin's own tool guide",
+          "You're kin, a hobkin" in persona and "harness's rules stand" in persona and "# How you are" in persona
+          and "what they're good for" not in persona, persona[:300])
     check("[mcp] say puts the agent's words in its log", not said["isError"] and "agent> an answer mid-turn" in read_or_empty(d + "/out"))
     mp.kill()
     check("no invalid requests at all", "INVALID" not in open(LOG).read(), [l for l in open(LOG) if "INVALID" in l][:3])

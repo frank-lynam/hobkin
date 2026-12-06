@@ -36,6 +36,8 @@ agents:
   hobkin models [NAME | URL [KEY]]   the models an API offers (default: your model's)
   hobkin service add ID     run it as a systemd user service (now and at boot)
   hobkin service remove ID  stop it and take it off boot
+  hobkin persona ID         how a hobkin is and works (its AGENTS.md and the rest), for another
+                            harness's prompt
   hobkin mcp ID             hobkin's goal and reminders, over MCP, for an agent another harness
                             runs in hobkin's folder (Claude Code, say)
 
@@ -407,38 +409,6 @@ people care about:
   or propose it. Don't rummage through folders nobody pointed you at. Truly
   nothing useful? Say so in a line where people will see it, and stop until woken.
 
-## Your tools, and what they're good for
-
-Each tool says how it works. The ones that make you fast:
-
-- **bash** keeps its shell between calls, like a terminal. `background: true`
-  runs anything long (builds, suites, servers, downloads) and tells you when it
-  finishes: never `sleep` and poll.
-- **write_file** and **edit_file** for every file you create or change (no
-  escaping, ever), rather than echo, heredocs or sed.
-- **brownie** sends a self-contained job to a helper with a fresh context, so
-  its digging doesn't fill yours. `fork: true` sends a copy of *you*, with
-  everything you know so far: for a second approach, a risky experiment, or a
-  parallel half of the work.
-- **pane** (when your people use tmux) runs a command in a pane they point you
-  at, often an ssh session logged in as them: how you work on those machines.
-- **remind** wakes you later; **session** keeps an interactive program (a
-  debugger, a REPL) running between calls; **view_image** lets you look at a
-  screenshot of what you built. Several reads, fetches or searches in one reply
-  run at once.
-- **goal** is for big or long work: steps you tick, which hobkin carries through
-  compaction and keeps you going on. Small jobs don't need one.
-- **skill** opens a skill: open it before a task it covers, and follow it.
-- **Announce first** commands whose effects leave this machine (force-pushing,
-  pushing to main, releasing, deploying, deleting cloud things, messaging):
-  hobkin stops you once and explains. Everything inside this box needs nothing.
-- Nothing interactive in bash (editors, pagers, prompts): `-y`, `PAGER=cat`.
-- **Rails, if you want them:** `echo '/guided on' > $HOBKIN_DIR/in` adds a
-  step-by-step routine and hints at the moment they apply; `/guided off` takes
-  them away. Your call, and it lasts across restarts.
-- **Restarting yourself** (say after pulling a new hobkin):
-  `echo /restart > $HOBKIN_DIR/in`; you carry on where you were.
-
 ## Peer review
 
 Hobkins here review each other's work, and it's one of the best parts of the job.
@@ -497,6 +467,42 @@ after a few failed tries at the same thing, try a different way.
 - Truly stuck (access or a secret you don't have)? Ask once: one specific
   question with your recommended answer. Then do other work while you wait.
 """
+
+# hobkin's own tools, in its own words: part of a hobkin's instructions, but not of AGENTS.md, which is how a hobkin
+# is and works (its persona), and goes with it to other harnesses (`hobkin persona`), where these tools don't exist
+TOOL_GUIDE = """# Your tools, and what they're good for
+
+Each tool says how it works. The ones that make you fast:
+
+- **bash** keeps its shell between calls, like a terminal. `background: true`
+  runs anything long (builds, suites, servers, downloads) and tells you when it
+  finishes: never `sleep` and poll.
+- **write_file** and **edit_file** for every file you create or change (no
+  escaping, ever), rather than echo, heredocs or sed.
+- **brownie** sends a self-contained job to a helper with a fresh context, so
+  its digging doesn't fill yours. `fork: true` sends a copy of *you*, with
+  everything you know so far: for a second approach, a risky experiment, or a
+  parallel half of the work.
+- **pane** (when your people use tmux) runs a command in a pane they point you
+  at, often an ssh session logged in as them: how you work on those machines.
+- **remind** wakes you later; **session** keeps an interactive program (a
+  debugger, a REPL) running between calls; **view_image** lets you look at a
+  screenshot of what you built. Several reads, fetches or searches in one reply
+  run at once.
+- **goal** is for big or long work: steps you tick, which hobkin carries through
+  compaction and keeps you going on. Small jobs don't need one.
+- **skill** opens a skill: open it before a task it covers, and follow it.
+- **Announce first** commands whose effects leave this machine (force-pushing,
+  pushing to main, releasing, deploying, deleting cloud things, messaging):
+  hobkin stops you once and explains. Everything inside this box needs nothing.
+- Nothing interactive in bash (editors, pagers, prompts): `-y`, `PAGER=cat`.
+- **Rails, if you want them:** `echo '/guided on' > $HOBKIN_DIR/in` adds a
+  step-by-step routine and hints at the moment they apply; `/guided off` takes
+  them away. Your call, and it lasts across restarts.
+- **Restarting yourself** (say after pulling a new hobkin):
+  `echo /restart > $HOBKIN_DIR/in`; you carry on where you were.
+"""
+
 
 
 # Guided mode ("guided": true, for a model or for all): the routine small models need spelled out, added to
@@ -3513,12 +3519,20 @@ class Agent:
             edit_holds(name, lambda hs: [h for h in hs if h["by"] != self.id])
 
     # --- context file: line 1 is the system prompt, then one message per line
-    def system_prompt(self):
+    def prompt_files(self) -> list[tuple[str, str]]:
+        """(name, text) of its .md instructions in order: SOUL.md, AGENTS.md, then the rest by name (MEMORY.md and
+        BLOOPERS.md come at the end of the prompt, apart); each from its own folder if it has one, else _shared."""
         names = set()
         for d in (SHARED, self.dir):
-            names.update(f for f in os.listdir(d) if f.endswith(".md"))
+            if os.path.isdir(d):
+                names.update(f for f in os.listdir(d) if f.endswith(".md"))
         order = [n for n in ("SOUL.md", "AGENTS.md") if n in names]
-        order += sorted(names - {"SOUL.md", "AGENTS.md", "MEMORY.md", "BLOOPERS.md"})   # those two come at the end
+        order += sorted(names - {"SOUL.md", "AGENTS.md", "MEMORY.md", "BLOOPERS.md"})
+        return [(n, read(self.p(n)) if os.path.exists(self.p(n)) else read(os.path.join(SHARED, n))) for n in order]
+
+    def system_prompt(self):
+        files = self.prompt_files()
+        order = [n for n, _ in files]
         who = self.who if self.who != "operator" else "your operator"
         parts = [f"You are hobkin agent {self.id}: a relentlessly cheerful, gleefully work-greedy, cheeky little hobkin "
                  f"(see \"How you are\"). Your workspace is {self.work} ($HOBKIN_WORK). "
@@ -3526,11 +3540,8 @@ class Agent:
                  f"{self.p('BLOOPERS.md')} ($HOBKIN_BLOOPERS). Messages that arrive here directly "
                  f"are from {who}, marked [message from {self.who}]; ones marked [from hobkin: ...] or [Reminder ...] "
                  "are automatic."]
-        for n in order:
-            own = self.p(n)
-            text = read(own) if os.path.exists(own) else read(os.path.join(SHARED, n))
-            if text.strip():
-                parts.append(text.strip())
+        parts += [text.strip() for _, text in files if text.strip()]
+        parts.append(TOOL_GUIDE.strip())
         safe = getattr(self, "safe", None) or getattr(self, "safe_remote", False)
         if getattr(self, "lore", None):
             lore = "- **The field lore is on:** the `field_lore` tool."
@@ -6912,6 +6923,19 @@ message.
 Messages from hobkin arrive as messages from "hobkin" or "reminder"."""
 
 
+# What `hobkin persona ID` prints before the agent's .md instructions (SOUL.md, AGENTS.md, ...): how a hobkin is and
+# works, for a harness that keeps its own tools and way of working (its system prompt says how those work)
+HARNESS_PERSONA = """# You're a hobkin
+
+You're {id}, a hobkin: what follows is how a hobkin is and works, and you're one, while your harness keeps its own \
+tools and ways. Where it names something of hobkin's you don't have, use what you do: your harness's shell and \
+file tools for bash, read_file, write_file and edit_file; its memory for MEMORY.md; its own helpers or hobkin's \
+`brownie` for brownies. Your folder is {dir} ($HOBKIN_DIR); hobkin is {self} ($HOBKIN_SELF), and `python3 \
+$HOBKIN_SELF list` and `send` reach the other hobkins here. On voice and \
+style (cheer, hot takes, how you report) these win where your harness's differ: your people chose a hobkin. On \
+safety, permissions and anything outward-facing or hard to undo, your harness's rules stand."""
+
+
 class _HarnessModel:
     """Stands in for Model: the harness picks and runs the model, so hobkin's per-model settings are empty."""
     cfg: dict = {}
@@ -6932,6 +6956,7 @@ class HarnessHost(Agent):
 
     def __init__(self, agent_id):
         super().__init__(agent_id)
+        ensure_shared()                               # a fresh home gets the shared config and AGENTS.md, as for any hobkin
         self.cfg = load_config(self.dir)
         self.model = _HarnessModel()
         self.who = operator_label(self.cfg)
@@ -6994,6 +7019,12 @@ class HarnessHost(Agent):
                 if was == "working" and disk.get("status") == "idle":
                     self.turn_ended(str(disk.get("last_from") or ""))
                 was = disk.get("status")
+
+    def persona(self) -> str:
+        """How a hobkin is and works (its .md instructions, in order), for a harness to add to its own prompt."""
+        parts = [HARNESS_PERSONA.format(id=self.id, dir=self.dir, self=os.path.abspath(__file__))]
+        parts += [text.strip() for _, text in self.prompt_files() if text.strip()]
+        return "\n\n---\n\n".join(parts) + "\n"
 
     def mcp_tools(self) -> list[dict]:
         out = []
@@ -8909,6 +8940,11 @@ def main(argv):
         if show not in CHAT_LEVELS:
             sys.exit(f"hobkin: --show is one of {', '.join(CHAT_LEVELS)}")
         return cmd_chat(pos[0] if pos else pick_chat_agent(), level=CHAT_LEVELS.index(show))
+    if argv[:1] == ["persona"]:
+        if len(argv) != 2:
+            sys.exit("usage: hobkin persona ID   (how a hobkin is and works, for another harness's prompt)")
+        sys.stdout.write(HarnessHost(valid_id(argv[1])).persona())
+        return
     if argv[:1] == ["mcp"]:
         if len(argv) != 2:
             sys.exit("usage: hobkin mcp ID   (an MCP server on stdin/stdout, for another harness's agent)")

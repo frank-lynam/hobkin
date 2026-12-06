@@ -204,8 +204,13 @@ only by you) and `skills/`. `~/.hobkins/_incidents/` holds shared incidents' hol
 **The system prompt** is:
 
 1. `SOUL.md`, then `AGENTS.md`, then the other `.md` files in name order;
-2. the list of skills (see below);
-3. `MEMORY.md`.
+2. hobkin's guide to its own tools (in the code, `TOOL_GUIDE`, so it changes with them);
+3. the list of skills (see below);
+4. `MEMORY.md`.
+
+`AGENTS.md` is the persona: how a hobkin is and works, nothing about hobkin's own tools, so it goes with a
+hobkin to another harness too (`hobkin persona`, below). An `AGENTS.md` from before 0.8.3 still holds a "Your
+tools, and what they're good for" section; the guide now comes from the code, so delete that section from yours.
 
 Each `.md` file is taken from the agent's folder if it has one, otherwise from
 `_shared/`. The prompt is rebuilt every turn, so edits take effect on the next one.
@@ -1018,7 +1023,7 @@ then its own text.
 - `reminders.json` is a plain file: read it, edit it, or delete entries. The
   agent's current reminders are also listed in its system prompt.
 
-## Another harness's agent: `hobkin mcp`
+## Another harness's agent: `hobkin mcp` and `hobkin persona`
 
 An agent whose loop is another harness's (a wrapper that runs Claude Code in a hobkin folder, say) can still get
 hobkin's own tools:
@@ -1035,6 +1040,14 @@ time under drive, up to `drive_max_pushes`), reminders as they come due, and bro
 `[from hobkin]` and `[from reminder]` messages. The harness writes `out` and the rest of `state.json`; hobkin
 writes only `goal`, `drive`, `guided` and `notify_times`, so `hobkin list`, `chat` and `watch` show the goal as
 usual.
+
+    hobkin persona ID
+
+prints how a hobkin is and works (its `SOUL.md`, `AGENTS.md` and the rest, without hobkin's own tool guide), with
+a note on top for the other harness: use its own tools where these name hobkin's, its own memory for
+`MEMORY.md`; on voice and style the hobkin's instructions win, on safety, permissions and anything outward-facing
+the harness's rules stand. Add it to the harness's prompt (Claude Code: `--append-system-prompt`) to make its
+agent a hobkin, while it keeps its own tools.
 
 ## Removing everything
 
