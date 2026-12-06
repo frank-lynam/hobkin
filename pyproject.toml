@@ -31,9 +31,9 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-lore = ["lorewell>=0.8.0"]   # the field lore and the history: what hobkins learn, and everything they did, searchable
+lore = ["lorewell>=0.8.1"]   # the field lore and the history: what hobkins learn, and everything they did, searchable
 chat = ["hearthside>=1.2"]   # hobkin chat's full editor: multi-line input, output above it, a status bar (stdlib only, like hobkin)
-all = ["lorewell>=0.8.0", "hearthside>=1.4"]   # everything: pip install "hobkin[all]" (both stdlib only: nothing third-party)
+all = ["lorewell>=0.8.1", "hearthside>=1.4"]   # everything: pip install "hobkin[all]" (both stdlib only: nothing third-party)
 
 [project.urls]
 Homepage = "https://github.com/frank-lynam/hobkin"

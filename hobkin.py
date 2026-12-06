@@ -81,7 +81,7 @@ message. Or run the file directly: python3 hobkin.py ... More: https://github.co
 
 from __future__ import annotations
 
-__version__ = "0.8.1"
+__version__ = "0.8.2"
 
 import email.utils
 import base64
@@ -967,7 +967,7 @@ ONE_AT_A_TIME = ("[hobkin: that's {n} replies in a row with one tool call each, 
                  "know you'll need into one reply.]")
 SINGLE_RUN = 4
 
-NO_WORK_SYSTEM = ("# Where your work comes from\n\nYou have no skills, so no work system (no tracker, no queue). "
+NO_WORK_SYSTEM = ("# Where your work comes from\n\nYou have no work system (no skill for a tracker or a queue). "
                   "Your work is what people ask you for here. Do it, report, and then end your turn and wait for "
                   "the next message: never go looking around the machine (your home directory, other folders, "
                   "other projects) for something to do.")
@@ -1759,6 +1759,12 @@ def find_skills(agent_dir: str, extra_dirs=()) -> dict[str, tuple[str, str]]:
                 name, desc = skill_header(path)
                 skills[name or entry] = (desc or "(no description)", path)
     return skills
+
+
+def work_skills(skills: dict) -> dict:
+    """The skills that are work (a tracker, a queue, a job), not reference: lorewell's (a lore to look things up in,
+    the history) carry its lore.py beside SKILL.md, and are something to consult, not somewhere work comes from."""
+    return {n: v for n, v in skills.items() if not os.path.exists(os.path.join(os.path.dirname(v[1]), "lore.py"))}
 
 
 def ensure_shared():
@@ -3572,7 +3578,7 @@ class Agent:
                                      f"{log}" for i, t, log in team) or "- (no one else right now)"
                 parts.append(TEAM.format(incident=g["incident"], members=members, me=self.id))
         skills = find_skills(self.dir, self.cfg.get("skill_dirs") or [])
-        if not skills and not getattr(self, "glass", None):
+        if not work_skills(skills) and not getattr(self, "glass", None):
             parts.append(NO_WORK_SYSTEM)
         if skills:
             parts.append("# Skills\n\nA skill is a set of instructions (and sometimes scripts) for one kind of task. "
@@ -5579,8 +5585,9 @@ class Agent:
                 f"\n{text}{hint}{kept}{recalled}")
 
     def has_work_system(self) -> bool:
-        """Any skills at all: somewhere work comes from besides the people talking to it here."""
-        return bool(find_skills(self.dir, self.cfg.get("skill_dirs") or []))
+        """Any skills that are work (not references: see work_skills): somewhere work comes from besides the people
+        talking to it here."""
+        return bool(work_skills(find_skills(self.dir, self.cfg.get("skill_dirs") or [])))
 
     def stamp(self) -> str:
         """The time now, for anything that wakes the agent, plus how long it's been when that's a while."""
@@ -6286,17 +6293,19 @@ class Agent:
         """Delete archives and finished jobs' folders older than KEEP_DAYS (the newest archive stays: the
         context points at it)."""
         cutoff = time.time() - KEEP_DAYS * 86400
-        if getattr(self, "history", None) is not None:         # the history reads them first, so none goes unread
-            try:
-                self.history.sync()
-            except Exception as e:
-                self.log("tidy", f"history: couldn't catch up before tidying the archive ({e}); keeping it")
-                return
+        history = getattr(self, "history", None)
+        if history is not None:                         # catch the history up (a second at most: another hobkin
+            try:                                        # holding it is catching it up too), then delete only what
+                history.sync(wait=1)                    # it has read, keeping the rest for next time
+            except Exception:
+                pass
         names = sorted(os.listdir(self.p("archive"))) if os.path.isdir(self.p("archive")) else []
         newest = {max((n for n in names if n.startswith(k)), default=None) for k in ("context-", "out-")}
         for name in names:
             f = self.p(f"archive/{name}")
             if name not in newest and os.path.isfile(f) and os.path.getmtime(f) < cutoff:
+                if history is not None and name.startswith("out-") and not history.has_read(f):
+                    continue                            # not in the history yet: kept until it is
                 os.remove(f)
         running = {j["dir"] for j in (self.state.get("jobs") or {}).values()}
         for name in os.listdir(self.p("jobs")) if os.path.isdir(self.p("jobs")) else []:

@@ -273,10 +273,15 @@ try:
               and any(n.startswith("out-") and "up:" in open(f"{d}/archive/{n}").read() for n in os.listdir(d + "/archive")), out[:300])
         check(f"[{api}] context size known ({st.get('context_source')})", st.get("context_tokens") == 12000, st)
         check(f"[{api}] handoff note points at the archive", "Your whole earlier conversation is saved in" in open(d + "/context.jsonl").read())
-        logs = [d + "/out"] + [f"{d}/archive/{n}" for n in os.listdir(d + "/archive") if n.startswith("out-")]
+        def survived():                    # (a request that came in mid-compaction waits its turn: give it one)
+            logs = [d + "/out"] + [f"{d}/archive/{n}" for n in os.listdir(d + "/archive") if n.startswith("out-")]
+            return f"seq 1 {last_n}" in open(d + "/context.jsonl").read() or any(
+                str(last_n) in seg for f in logs for seg in read_or_empty(f).split("compacted; note")[1:])
+        for _ in range(50):
+            if survived(): break
+            time.sleep(0.2)
         check(f"[{api}] request survives compaction (in the context, or answered after a compaction, in any log: a later "
-              "compaction can archive the answer)", f"seq 1 {last_n}" in open(d + "/context.jsonl").read() or any(
-                  str(last_n) in seg for f in logs for seg in read_or_empty(f).split("compacted; note")[1:]))
+              "compaction can archive the answer)", survived())
         for _ in range(100):                                   # let the last turn finish first
             if json.load(open(d + "/state.json")).get("status") == "idle": break
             time.sleep(0.2)
@@ -470,7 +475,9 @@ try:
     last = last_results(d)["content"][0]["content"]
     check("[skill] tool gives folder, files and instructions", d.split("/files/")[0] + "/files/_shared/skills/release" in last
           and "scripts/go.sh" in last and "Run scripts/go.sh" in last, last)
-    call("skill", {"name": "nope"}, "No skill named 'nope'. Skills: release")
+    call("skill", {"name": "nope"}, "No skill named 'nope'. Skills: ")
+    check("[skill] an unknown skill names the ones there are (with lorewell, the history skill too)",
+          re.search(r"No skill named 'nope'\. Skills: (history, )?release", open(d + "/context.jsonl").read()) is not None)
     p.send_signal(signal.SIGTERM); p.wait(10)
     # requests_per_minute: shared across agents on the same API/model/key
     h = home("rpm", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY",
@@ -1018,7 +1025,7 @@ try:
     r = run("chat", "s1", input='call: write_file {"path": "fix.txt", "content": "x"}\n')
     check("[steps] with the plan said, the change goes through", os.path.exists(hs + "/s1/work/fix.txt"), r.stdout)
     check("[chat] an agent with no skills is told its work is what people ask, not the machine",
-          "You have no skills, so no work system" in ctx_s1 and "don't go looking for work" in ctx_s1, ctx_s1[:300])
+          "You have no work system" in ctx_s1 and "don't go looking for work" in ctx_s1, ctx_s1[:300])
     r = run("chat", "s1", input="/model fakr\n")
     check("[model] /model with a name nobody offers says so", "no model 'fakr'" in r.stdout and "Close: fake" in r.stdout, r.stdout)
     r = run("chat", "s1", input="/model fake-costly\n")
@@ -1200,7 +1207,7 @@ try:
           and json.load(open(ad + "/config.json"))["inbox"]["url"].endswith("/api/chat/inbox?flat=1")
           and "hb-good" not in open(ad + "/context.jsonl").read(), r.stdout)
     check("[hearthboard] other agents here don't get the board's skill (s1 isn't a worker)",
-          "You have no skills, so no work system" in open(hs + "/s1/context.jsonl").read())
+          "You have no work system" in open(hs + "/s1/context.jsonl").read())
     # A setup on a machine that's already set up changes nothing shared: the new model is that agent's own
     shared_before = open(hs + "/_shared/config.json").read()
     r = run("http://127.0.0.1:48702/v1", "fake-costly", "sk-other", "--no-service", "--id", "s2")
