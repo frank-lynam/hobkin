@@ -40,5 +40,6 @@
   (`# ----`, `# --- `) true and docstrings saying what each part does and why. Write a fact once, beside the
   code that uses it; instructions say what and why, and point here for how.
 - **Tests:** `python3 tests/test_hobkin.py` (real processes against
-  `tests/fake_api.py`; no key, no cost). Add a check for every behaviour you change.
+  `tests/fake_api.py`; no key, no cost). Add a check for every behaviour you change. `--only WORD` runs just the
+  sections whose name or check tags contain WORD (plus what they need), often in seconds, and `--list` names them.
 - GitHub: `frank-lynam/hobkin` (remote `origin` uses the `github-hobkin` SSH alias). Commit and push finished work.

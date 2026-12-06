@@ -1,16 +1,28 @@
 """End-to-end tests: real hobkin processes against tests/fake_api.py (no real model, no cost).
 
-    python3 tests/test_hobkin.py
+    python3 tests/test_hobkin.py                 # everything, in order (10-20 minutes)
+    python3 tests/test_hobkin.py --only mcp      # the sections whose name or check tags contain a word (repeat, or a,b)
+    python3 tests/test_hobkin.py --list          # the sections, their tags, and what each needs run first
+
+Each block of checks is a section (a function below, marked @section). A section sets up what it uses: the fake APIs
+(fake_apis(), done for it unless apis=False), the fake web server (fake_web()), its own home. Where one carries on
+from another's agent (the s1 setup and its lore, say), it names that section in needs=, and --only runs that first.
 """
-import json, os, types, re, select, urllib.request, subprocess, sys, time, shutil, signal, tempfile
+import argparse, inspect, json, os, types, re, select, urllib.request, subprocess, sys, time, shutil, signal, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOB = os.path.join(HERE, "..", "hobkin.py")
+sys.path.insert(0, os.path.join(HERE, ".."))          # `import hobkin` in the sections that look inside it
 BASE = tempfile.mkdtemp(prefix="hobkin-test-")
 LOG = os.path.join(BASE, "fake_api.log")
 os.environ["FAKE_API_LOG"] = LOG
 procs = []
+mocks = {}
 def mock(port, ctx, listctx="list"):
-    p = subprocess.Popen([sys.executable, os.path.join(HERE, "fake_api.py"), str(port), str(ctx), listctx]); procs.append(p); time.sleep(0.5); return p
+    # One fake API per port: a section run on its own starts what it uses; in a whole run, the first start stands
+    if port not in mocks:
+        mocks[port] = subprocess.Popen([sys.executable, os.path.join(HERE, "fake_api.py"), str(port), str(ctx), listctx])
+        procs.append(mocks[port]); time.sleep(0.5)
+    return mocks[port]
 def home(name, model_cfg, extra=None):
     h = os.path.join(BASE, name); os.makedirs(h + "/_shared", exist_ok=True)
     # Guided mode, unless a test says otherwise: most of these checks are of the routine and its hints, which are
@@ -51,7 +63,76 @@ def check(name, cond, info=""):
     print(("PASS " if cond else "FAIL ") + name + ("" if cond else f"  {info}")); 
     if not cond: global failed; failed = True
 failed = False
-try:
+def until(cond, t=30):
+    end = time.time() + t
+    while time.time() < end:
+        try:
+            if cond(): return True
+        except (OSError, ValueError, KeyError): pass
+        time.sleep(0.2)
+    return False
+def st_of(d): return json.load(open(d + "/state.json"))
+def fake_apis():
+    """The fake APIs most sections talk to: Anthropic style on 48701, OpenAI style on 48702, both a 100k window."""
+    mock(48701, 100000); mock(48702, 100000)
+web_certs = []
+def fake_web():
+    """The fake web server (pages, SSO, search, a hearthboard) on 48790, and over TLS with client certificates on 48791."""
+    if web_certs: return web_certs[0]
+    certs = os.path.join(BASE, "certs"); os.makedirs(certs)
+    def ossl(*a):
+        subprocess.run(["openssl", *a], cwd=certs, check=True, capture_output=True)
+    # The extensions a real CA sets: Python 3.13+ checks them (VERIFY_X509_STRICT)
+    ossl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-days", "2", "-subj", "/CN=Test CA",
+         "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+    leaf = "authorityKeyIdentifier=keyid,issuer\nsubjectKeyIdentifier=hash\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+    open(os.path.join(certs, "server.cnf"), "w").write(leaf + "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n")
+    open(os.path.join(certs, "client.cnf"), "w").write(leaf + "extendedKeyUsage=clientAuth\n")
+    for who, extra in (("server", ["-extfile", "server.cnf"]), ("client", ["-extfile", "client.cnf"])):
+        ossl("req", "-newkey", "rsa:2048", "-nodes", "-keyout", f"{who}.key", "-out", f"{who}.csr", "-subj", f"/CN=hobkin-{who}")
+        ossl("x509", "-req", "-in", f"{who}.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
+             "-out", f"{who}.pem", "-days", "2", *extra)
+    web = subprocess.Popen([sys.executable, os.path.join(HERE, "fake_web.py"), "48790", "48791", certs]); procs.append(web)
+    time.sleep(0.8)
+    web_certs.append(certs); return certs
+# free mode's homes (the default outside these tests: most checks here are of guided mode)
+def free_home(name, port=48762, extra=None, model_extra=None):
+    return home(name, {"api": "anthropic", "base_url": f"http://127.0.0.1:{port}", "model": f"fake{port}",
+                       "key_env": "TESTKEY", "max_output_tokens": 200, **(model_extra or {})},
+                {"guided": False, "field_lore": False, **(extra or {})})
+ctxt = lambda d: open(d + "/context.jsonl").read()
+outt = lambda d: open(d + "/out").read()
+
+SECTIONS = []
+def section(name, needs=(), apis=True, final=False):
+    """Marks a block of checks. needs: sections whose agents or state it carries on with (run first under --only);
+    apis: start the fake APIs first; final: a check over the whole run, run after any selection that used the APIs."""
+    def add(fn):
+        src = inspect.getsource(fn)
+        tags = set(re.findall(r'check\(f?"\[([^\]]+)\]', src))
+        if "{api}" in tags: tags = (tags - {"{api}"}) | {"anthropic", "openai"}
+        SECTIONS.append(types.SimpleNamespace(name=name, fn=fn, needs=needs, apis=apis, final=final, tags=sorted(tags)))
+        return fn
+    return add
+def chosen_sections(words):
+    """The sections to run for --only WORDs: those whose name or check tags contain a word, and what they need."""
+    if not words: return list(SECTIONS)
+    by_name = {s.name: s for s in SECTIONS}
+    want = {s.name for s in SECTIONS if not s.final and any(w in s.name or any(w in t.lower() for t in s.tags) for w in words)}
+    todo = list(want)
+    while todo:
+        for n in by_name[todo.pop()].needs:
+            if n not in want: want.add(n); todo.append(n)
+    return [s for s in SECTIONS if s.name in want or (s.final and want)]
+def run_sections(chosen, whole):
+    for s in chosen:
+        if s.final and not whole and not os.path.exists(LOG): continue      # (no fake API ran: nothing to look at)
+        if s.apis: fake_apis()
+        s.fn()
+
+
+@section("unit", apis=False)
+def sec_unit():
     # Context from a models list: llama-server's meta.n_ctx, and a one-model server answers to any name
     import importlib.util
     _spec = importlib.util.spec_from_file_location("hobkin_mod", HOB)
@@ -76,6 +157,10 @@ try:
     _listing["data"].append({"id": "other", "context_length": 9})
     check("two models: no guessing which", hk.endpoint_model("http://x/v1", "qwen", None, None).query_limits()[0] is None)
     check("two models: its own entry", hk.endpoint_model("http://x/v1", "other", None, None).query_limits()[0] == 9)
+
+
+@section("api-basics", apis=False)     # (it starts the fake APIs itself)
+def sec_api_basics():
     for api, port in (("anthropic", 48701), ("openai", 48702)):
         mock(port, 100000)
         base = f"http://127.0.0.1:{port}" + ("/v1" if api == "openai" else "")
@@ -244,6 +329,10 @@ try:
         p.send_signal(signal.SIGTERM); p.wait(10)
         check(f"[{api}] no invalid requests", "INVALID" not in open(LOG).read())
 
+
+
+@section("compaction")
+def sec_compaction():
     # compaction on a tiny context; context size learned from error when the API doesn't list it
     for api, port, listctx in (("anthropic", 48703, "list"), ("openai", 48704, "nolist")):
         mock(port, 12000, listctx)
@@ -295,6 +384,10 @@ try:
         seen = "".join(open(f"{d}/archive/{n}").read() for n in os.listdir(d + "/archive") if n.startswith("context-")) + open(d + "/context.jsonl").read()
         check(f"[{api}] answers after compaction, with the message in its context", "agent> echo:" in tail and "still there?" in seen, tail[-300:])
         p.send_signal(signal.SIGTERM); p.wait(10)
+
+
+@section("front-desk")
+def sec_front_desk():
     # the front desk: a message while a command runs is answered then, the command keeps going, the worker hears it
     h = home("frontdesk", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
              {"idle_prompt": None})
@@ -317,6 +410,10 @@ try:
           [len(r["messages"]) for r in reqs[-3:]])
     p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("context-budget")
+def sec_context_budget():
     # context: a budget below the model's window; compaction at good moments; the goal carried over
     h = home("ctxbudget", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY",
                            "max_output_tokens": 200}, {"idle_prompt": None, "context_budget": 24000, "compact_early": 0.5})
@@ -341,6 +438,10 @@ try:
           "[Result of the command before it]" in first and "9000" in first and "[Result of your last command]" in first,
           first[-1500:])
     p.send_signal(signal.SIGTERM); p.wait(10)
+
+
+@section("context-default")
+def sec_context_default():
     # The default compact_early is 0.75: the same work, past half but under three quarters, isn't compacted on a tick
     h = home("ctxdefault", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY",
                             "max_output_tokens": 200}, {"idle_prompt": None, "context_budget": 24000})
@@ -360,6 +461,10 @@ try:
     check("[context] by default, past half but under 0.75: a ticked step doesn't compact",
           "compacting" not in open(d + "/out").read() and not os.path.isdir(d + "/archive"), (share, open(d + "/out").read()[-400:]))
     p.send_signal(signal.SIGTERM); p.wait(10)
+
+
+@section("context-idle")
+def sec_context_idle():
     # Between tasks: past half, it compacts while idle, and doesn't wake itself up for it
     h = home("ctxidle", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY",
                          "max_output_tokens": 200}, {"idle_prompt": None, "context_budget": 24000, "compact_early": 0.5,
@@ -378,6 +483,10 @@ try:
           and "nothing in progress" in msgs[0]["content"][0]["text"], [m["role"] for m in msgs])
     p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("skills")
+def sec_skills():
     # skills: shared, overridden per agent, extra dirs from config; listed (not inlined) in the prompt
     extra = os.path.join(BASE, "extra-skills")
     h = home("skills", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
@@ -403,6 +512,10 @@ try:
     check("[skills] folder name used when there's no front matter", "**nofront**: (no description)" in system, system[-900:])
     check("[skills] the agent can read one", "SECRET-BODY-TEXT" in open(d + "/out").read())
     p.send_signal(signal.SIGTERM); p.wait(10)
+
+
+@section("shell")
+def sec_shell():
     # shell state carries over; secrets never saved; reset; login profile on a fresh shell
     fake_home = os.path.join(BASE, "fakehome"); os.makedirs(fake_home)
     open(os.path.join(fake_home, ".profile"), "w").write("export LOGIN_MARK=from-profile\n")
@@ -432,6 +545,10 @@ try:
     check("[shell] reset starts fresh in the workspace", "=> (exit code 0; now in your workspace)\n    fresh A= login=from-profile" in after, after[:400])
     p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("files")
+def sec_files():
     # file tools: exact text in and out, helpful edit errors, paging; the skill tool
     h = home("files", {"api": "openai", "base_url": "http://127.0.0.1:48702/v1", "model": "fake", "key_env": "TESTKEY"})
     os.makedirs(h + "/_shared/skills/release/scripts")
@@ -479,6 +596,10 @@ try:
     check("[skill] an unknown skill names the ones there are (with lorewell, the history skill too)",
           re.search(r"No skill named 'nope'\. Skills: (history, )?release", open(d + "/context.jsonl").read()) is not None)
     p.send_signal(signal.SIGTERM); p.wait(10)
+
+
+@section("rpm")
+def sec_rpm():
     # requests_per_minute: shared across agents on the same API/model/key
     h = home("rpm", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY",
                      "requests_per_minute": 3})
@@ -496,6 +617,10 @@ try:
     say(d2, "/stop"); p2.wait(10)
     check("[rpm] /stop works while waiting", p2.returncode == 0)
     p1.send_signal(signal.SIGTERM); p1.wait(10)
+
+
+@section("keys")
+def sec_keys():
     # a model that expects a key but has none: stop with a clear message, no request sent
     h = home("nokey", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake",
                        "key_env": "NO_SUCH_KEY_VAR", "key_file": "~/no-such-key-file"})
@@ -504,6 +629,10 @@ try:
     check("[keys] missing key stops with a clear message", r.returncode != 0 and "no API key for model m (fake via" in r.stderr
           and "NO_SUCH_KEY_VAR" in r.stderr and "~/no-such-key-file" in r.stderr, r.stderr)
     check("[keys] no request was sent", len(open(LOG).read()) == before)
+
+
+@section("config")
+def sec_config():
     # config: models come only from the files; "model" must name one of them
     h = home("cfg", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"})
     cfg = json.load(open(h + "/_shared/config.json")); cfg["model"] = "claude"          # the deleted default
@@ -523,6 +652,10 @@ try:
                        capture_output=True, text=True, timeout=20)
     check("[config] two models and no \"model\": asks you to pick", r.returncode != 0 and "\"model\" isn't set" in r.stderr
           and "m, extra" in r.stderr, r.stderr)
+
+
+@section("reminders")
+def sec_reminders():
     # reminders: fire while idle, validation, list/cancel, prompt section, late + repeating after a restart
     h = home("remind", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"})
     p, aid, d = start(h)
@@ -564,6 +697,10 @@ try:
     say(d, "hello"); wait_for(d, "echo: hello"); say(d, "again"); wait_for(d, "echo: again")
     check("[remind] a broken reminders.json is reported once", open(d + "/out").read().count("isn't valid JSON") == 1)
     p.send_signal(signal.SIGTERM); p.wait(10)
+
+
+@section("operator")
+def sec_operator():
     # operator: names the sender of direct messages; automatic ones are marked as such
     h = home("who", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
              {"operator": "frank", "idle_prompt": "Check for new work.", "idle_seconds": 3})
@@ -594,6 +731,10 @@ try:
                        capture_output=True, text=True, timeout=30)
     check("[who] chat doesn't echo your own (named) messages", "echo: via chat" in r.stdout and "frank> via chat" not in r.stdout, r.stdout)
     p.send_signal(signal.SIGTERM); p.wait(10)
+
+
+@section("thinking")
+def sec_thinking():
     # thinking, effort and extra_body reach the request, in each API's own shape
     for api, port, path_ in (("anthropic", 48701, "/v1/messages"), ("openai", 48702, "/chat/completions")):
         base = f"http://127.0.0.1:{port}" + ("/v1" if api == "openai" else "")
@@ -608,6 +749,10 @@ try:
               and sent.get("metadata") == {"user_id": "t"}, {k: sent.get(k) for k in ("thinking", "output_config", "reasoning_effort", "metadata")})
         p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("config-warnings")
+def sec_config_warnings():
     # config: typos and wrong types are warned about, and the agent still starts
     h = home("warn", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY",
                       "requests_per_minut": 5}, {"idel_seconds": 3, "compact_at": "0.8"})
@@ -625,6 +770,10 @@ try:
     nudges = sum(b.get("text", "").startswith("[hobkin: that reads like a committee") for m in ctx(d) for b in m["content"] if m["role"] == "user")
     check("[voice] a committee-speak reply gets one nudge", nudges == 1, nudges)
     p.send_signal(signal.SIGTERM); p.wait(10)
+
+
+@section("rate-limits")
+def sec_rate_limits():
     # provider rate limits (429): wait exactly as long as the API says, guess well when it doesn't,
     # and share the cooldown so other agents on the same key don't poke it
     import urllib.request as _ur
@@ -660,6 +809,10 @@ try:
     check("[429] both carry on afterwards, still one blocked call", served() - before == 1, served() - before)
     for p_ in (p1, p2): p_.send_signal(signal.SIGTERM); p_.wait(10)
 
+
+
+@section("jobs")
+def sec_jobs():
     # background jobs: report back when they finish, even across a restart
     h = home("jobs", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"})
     p, aid, d = start(h)
@@ -676,6 +829,10 @@ try:
     check("[jobs] a job that finished while hobkin was stopped is reported after restart", "after-restart" in open(d + "/context.jsonl").read())
     p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("quiet-nudges")
+def sec_quiet_nudges():
     # nudges stay quiet while the agent has its own wake-up set (a reminder or a job)
     h = home("quiet", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
              {"idle_prompt": "nag me", "idle_seconds": 2})
@@ -694,6 +851,10 @@ try:
     check("[quiet] once nothing's scheduled, the idle nag is back", True)
     p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("announce")
+def sec_announce():
     # announce first: outward-facing commands wait for an announcement and a delay; /veto stops them
     h = home("announce", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
              {"announce_first": {"test rockets": "launch-rockets"}, "announce_delay": 2, "idle_prompt": None})
@@ -738,6 +899,10 @@ try:
     check("[announce] /approve runs it now, without waiting out the delay", thrice, open(d + "/out").read()[-600:])
     p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("budget")
+def sec_budget():
     # daily budget: one last turn to say so, then paused
     h = home("budget", {"api": "openai", "base_url": "http://127.0.0.1:48702/v1", "model": "fake-costly", "key_env": "TESTKEY"},
              {"daily_budget_usd": 1.0, "idle_prompt": None})
@@ -752,22 +917,12 @@ try:
     check("[budget] a notice turn, then paused for the day", json.load(open(d + "/state.json")).get("status") == "paused (budget)")
     p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("web")
+def sec_web():
     # the web: pages as text, paging, JSON, downloads, meta refresh, SSO with cookies, search, client certificates
-    certs = os.path.join(BASE, "certs"); os.makedirs(certs)
-    def ossl(*a):
-        subprocess.run(["openssl", *a], cwd=certs, check=True, capture_output=True)
-    # The extensions a real CA sets: Python 3.13+ checks them (VERIFY_X509_STRICT)
-    ossl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-days", "2", "-subj", "/CN=Test CA",
-         "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
-    leaf = "authorityKeyIdentifier=keyid,issuer\nsubjectKeyIdentifier=hash\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
-    open(os.path.join(certs, "server.cnf"), "w").write(leaf + "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n")
-    open(os.path.join(certs, "client.cnf"), "w").write(leaf + "extendedKeyUsage=clientAuth\n")
-    for who, extra in (("server", ["-extfile", "server.cnf"]), ("client", ["-extfile", "client.cnf"])):
-        ossl("req", "-newkey", "rsa:2048", "-nodes", "-keyout", f"{who}.key", "-out", f"{who}.csr", "-subj", f"/CN=hobkin-{who}")
-        ossl("x509", "-req", "-in", f"{who}.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
-             "-out", f"{who}.pem", "-days", "2", *extra)
-    web = subprocess.Popen([sys.executable, os.path.join(HERE, "fake_web.py"), "48790", "48791", certs]); procs.append(web)
-    time.sleep(0.8)
+    certs = fake_web()
     W = "http://127.0.0.1:48790"
     h = home("web", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
              {"idle_prompt": None, "web": {"search_url": W + "/ddg", "client_cert":
@@ -811,6 +966,10 @@ try:
     check("[web] no certificate configured: the internal host refuses", True)
     p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("long-life")
+def sec_long_life():
     # a long life: time stamps, size limits, fallback models and alerts, pruning, /restart
     h = home("long", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake-gone", "key_env": "TESTKEY"},
              {"idle_prompt": None, "fallback_models": ["n2", "nope"], "field_lore": False,   # the limits without the lore
@@ -888,6 +1047,10 @@ try:
           "on another model now: carrying on" in out and json.load(open(d + "/state.json"))["model"].startswith("n2"), out[-600:])
     p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("limits")
+def sec_limits():
     # /limits: the context window asked for again on demand
     mock(48705, 100000)
     h = home("limits", {"api": "anthropic", "base_url": "http://127.0.0.1:48705", "model": "fake", "key_env": "TESTKEY"},
@@ -900,7 +1063,12 @@ try:
     check("[limits] /limits picks up a changed window", json.load(open(d + "/state.json"))["context_tokens"] == 60000)
     p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("setup")
+def sec_setup():
     # one-line setup: hobkin URL MODEL KEY --chat (in the background here; CI has no systemd)
+    global hs, env, run, cfg, key_file, ctx_s1       # s1 and its home: the sections that need "setup" carry on with them
     hs = os.path.join(BASE, "setup")
     env = {**os.environ, "HOBKIN_HOME": hs}
     run = lambda *a, **k: subprocess.run([sys.executable, HOB, *a], env=env, capture_output=True, text=True, timeout=60, **k)
@@ -929,7 +1097,6 @@ try:
     check("[chat] tool calls are hidden, the reply shown", "$>" not in r.stdout and "=>" not in r.stdout
           and "    hidden-out-42" not in r.stdout and "s1> Done. Output was: hidden-out-42" in r.stdout, r.stdout)
     check("[chat] piped chat stays plain text (no colour codes)", "\x1b[" not in r.stdout, repr(r.stdout[:200]))
-    sys.path.insert(0, os.path.join(HERE, ".."))
     import hobkin as hb
     g1, d1 = hb.antler("s1", 79)
     g2, _ = hb.antler("s1", 79)
@@ -1015,6 +1182,10 @@ try:
     check("[prompt] a check handed over goes where it reports, paste-ready; no handoff or checklist files",
           "hand it over where you report" in ctx_s1 and "paste and run" in ctx_s1
           and "HANDOFF" not in ctx_s1 and "CHECKLIST" not in ctx_s1 and "NOTES.md" not in ctx_s1, ctx_s1[:300])
+
+
+@section("greet", needs=["setup"])
+def sec_greet():
     # Opening a chat asks the agent to say hello first
     run("send", "s1", "/hello /home/frank/projects/site")
     for _ in range(50):
@@ -1024,6 +1195,10 @@ try:
     check("[chat] opening a chat asks the agent to introduce itself by name", "just opened a chat with you" in c1
           and "(you're s1)" in c1 and "command /hello" not in open(hs + "/s1/out").read()
           and "from /home/frank/projects/site (their terminal's folder" in c1, c1[-400:])
+
+
+@section("four-steps", needs=["setup"])
+def sec_four_steps():
     # Four steps out loud: a file change before a plan's been said isn't run (once); planning files always are
     r = run("chat", "s1", input='noplan-call: write_file {"path": "fix.txt", "content": "x"}\n')
     check("[steps] a file change before **What would:** is said isn't run, and says why", "not run: no plan said yet" in open(hs + "/s1/out").read()
@@ -1074,7 +1249,12 @@ try:
           acfg["model"] == "fake-costly" and acfg["models"]["fake-costly"]["base_url"] == "http://127.0.0.1:48702/v1", r.stdout)
     r = run("chat", "s1", input="/model fake sideways\n")
     check("[model] /model with a second word that isn't a style says how it goes", "/model NAME [@SERVICE] [anthropic|openai]" in r.stdout, r.stdout)
+
+
+@section("lore", needs=["setup"])
+def sec_lore():
     # The field lore (lorewell): filed with the tool, recalled when it bears on a message, aliases joining names
+    global lorewell, lore                             # s1's field lore: the sections that need "lore" look in it
     import lorewell
     lore = lorewell.Living(hs + "/_shared/field.lore.db")
     run("chat", "s1", input='call: field_lore {"action": "remember", "entries": [{"topic": "repo/widget/build", "text": '
@@ -1100,6 +1280,10 @@ try:
     run("chat", "s1", input='call: field_lore {"action": "alias", "alias": "Linium F", "name": "flynam"}\n')
     check("[lore] field_lore alias joins a name to someone's (their canonical name)", lore.names_of("linium f")
           == ["frank", "flynam", "linium f"], lore.names_of("linium f"))
+
+
+@section("lore-one-home", needs=["lore"])
+def sec_lore_one_home():
     # One fact, one home: a fact another topic holds isn't filed again; the batch's other entries still are
     lore.remember("repo/widget/why", "Widget keeps every order forever because the auditors ask for seven years of them.")
     r = run("chat", "s1", input='call: field_lore {"action": "remember", "entries": [{"topic": "repo/widget/gotchas", "text": '
@@ -1109,6 +1293,10 @@ try:
     check("[lore] one fact, one home: a fact another topic already holds is refused, naming it; the rest are filed",
           "not filed: repo/widget/gotchas" in json.dumps(res) and "repo/widget/why" in json.dumps(res)
           and lore.get("repo/widget/gotchas") is None and lore.get("env/printer"), res)
+
+
+@section("own-files", needs=["setup"])
+def sec_own_files():
     # It knows its own files; the blooper reel is in the prompt once; an instruction change shows in the chat
     open(hs + "/s1/BLOOPERS.md", "w").write("- tripped on the rug (marker-7731)\n")
     open(hs + "/s1/AGENTS.md", "w").write("Always say hi first.\n")
@@ -1123,11 +1311,19 @@ try:
     out = open(hs + "/s1/out").read()
     check("[self] a new instruction file is shown in the chat, with what it says", "instructions new: " + hs + "/s1/AGENTS.md"
           in out and "+Always say hi first." in out, out[-600:])
+
+
+@section("action-nudge", needs=["setup"])
+def sec_action_nudge():
     # A reply that ends by announcing an action ("Let me commit it now."), with no action: nudged, once
     run("chat", "s1", input="Let me commit it now.\n")
     cx = open(hs + "/s1/context.jsonl").read()
     check("[nudge] a turn that ends announcing what it'll do, without doing it, is told to do it (once)",
           cx.count("you said what you'd do next") == 1 and "Let me commit it now." in cx, cx[-600:])
+
+
+@section("lore-files", needs=["setup"])
+def sec_lore_files():
     # With the field lore, the always-shown files are smaller, and say that the world's facts belong in the lore
     open(hs + "/s1/MEMORY.md", "w").write("".join(f"- note {i}: " + "y" * 120 + "\n" for i in range(70)))   # ~9 KB
     run("chat", "s1", input="and now?\n")
@@ -1135,7 +1331,12 @@ try:
     check("[lore] with the field lore, memory's limit is smaller (8 KB, not 24) and says to move facts to the lore",
           "your memory is 9" in sp and "past its 8 KB limit" in sp and "belong in the field lore" in sp
           and "Keep here only what's yours" in sp, sp[-2500:])
+
+
+@section("librarian-moved", needs=["lore"])
+def sec_librarian_moved():
     # The librarian's MOVED lines come out of memory, but only what it really filed and what's really there
+    import hobkin as hb
     open(hs + "/s1/MEMORY.md", "w").write("- working for Pat on the SSP\n- widget builds with make, 20 min suite\n"
                                           "- the NAS is at nas01\n")
     import types
@@ -1149,6 +1350,10 @@ try:
           gone == ["repo/widget/build: - widget builds with make, 20 min suite"]
           and open(hs + "/s1/MEMORY.md").read() == "- working for Pat on the SSP\n- the NAS is at nas01\n", gone)
     open(hs + "/s1/MEMORY.md", "w").write("")
+
+
+@section("librarian-compaction", needs=["setup"])
+def sec_librarian_compaction():
     # Compaction hands the conversation to a librarian brownie, in the background, its report only logged
     run("chat", "s1", input="/compact\n")
     for _ in range(150):
@@ -1158,6 +1363,10 @@ try:
     check("[lore] at compaction a librarian brownie gets the note, and reports to the log, not the agent",
           "librarian (brownie #" in out and not any("a brownie you sent reports back" in json.dumps(m) for m in ctx(hs + "/s1")),
           out[-800:])
+
+
+@section("lore-tidy", needs=["lore"])
+def sec_lore_tidy():
     # The lore's own tidy: once it has 10 topics, an idle hobkin has a librarian brownie tidy it (the first time at once)
     for i in range(10):
         lore.remember(f"tools/thing{i}", f"Thing {i} is used for job number {i} by the night shift.", overlap_ok=True)
@@ -1168,6 +1377,10 @@ try:
     check("[lore] the field lore gets a regular tidy by a librarian brownie, stamped so one hobkin a machine does it",
           "lore (brownie #" in open(hs + "/s1/out").read() and os.path.exists(hs + "/_shared/lore-tidied"),
           open(hs + "/s1/out").read()[-600:])
+
+
+@section("stash", needs=["lore"])
+def sec_stash():
     # Stash: to a folder store and back, onto another "machine" (another home)
     store = os.path.join(BASE, "stash-store")
     r = run("stash", "s1", store, "--keep-running")
@@ -1191,7 +1404,13 @@ try:
     check("[stash] auto-stash after it was popped elsewhere: doesn't overwrite it, and says it moved (exit 3)",
           r.returncode == 3 and "popped on another-box" in r.stdout, r.stdout + r.stderr)
     run("send", "s1", "/stop")
+
+
+@section("hearthboard", needs=["setup"])
+def sec_hearthboard():
     # --hearthboard: join a board (the fake web server plays one); a bad token is refused before anything's written
+    global ad                                         # the worker it makes: "board-projects" checks it too
+    fake_web()
     r = run("--hearthboard", "http://127.0.0.1:48790/board", "hb-bad", "--no-service")
     check("[hearthboard] a token the board refuses stops it", r.returncode != 0 and "refused that token (HTTP 401)" in r.stderr,
           r.stdout + r.stderr)
@@ -1216,6 +1435,10 @@ try:
           and "hb-good" not in open(ad + "/context.jsonl").read(), r.stdout)
     check("[hearthboard] other agents here don't get the board's skill (s1 isn't a worker)",
           "You have no work system" in open(hs + "/s1/context.jsonl").read())
+
+
+@section("setup-again", needs=["setup"])
+def sec_setup_again():
     # A setup on a machine that's already set up changes nothing shared: the new model is that agent's own
     shared_before = open(hs + "/_shared/config.json").read()
     r = run("http://127.0.0.1:48702/v1", "fake-costly", "sk-other", "--no-service", "--id", "s2")
@@ -1226,7 +1449,12 @@ try:
           and acfg["models"]["fake-costly"]["key_file"].startswith(hs + "/s2/")
           and json.load(open(hs + "/s2/state.json"))["model"].startswith("fake-costly"), r.stdout + r.stderr)
     run("send", "s2", "/stop")
+
+
+@section("board-join-running", needs=["setup"])
+def sec_board_join_running():
     # Two steps: an agent you already have (running) joins a board; it restarts in place and is told
+    fake_web()
     r = run("http://127.0.0.1:48702/v1", "fake", "--no-service", "--id", "s3")
     ups = open(hs + "/s3/out").read().count(" up: ")
     r = run("--hearthboard", "http://127.0.0.1:48790/board", "hb-good", "--id", "s3")
@@ -1241,6 +1469,10 @@ try:
           and "/api/wait" in json.load(open(hs + "/s3/config.json"))["wake"]["url"]
           and "You're now a worker on the hearthboard at http://127.0.0.1:48790/board, as worker.7" in c3, r.stdout + r.stderr)
     run("send", "s3", "/stop")
+
+
+@section("board-projects", needs=["hearthboard"])
+def sec_board_projects():
     # Projects: --project narrows a worker to some of its board projects, in its own config only; the board wait
     # asks for them, the wake names the ticket's project, and the heartbeat says which it serves
     shared_before = open(hs + "/_shared/config.json").read()
@@ -1279,8 +1511,11 @@ try:
         if json.load(open(hs + "/s1/state.json")).get("status") == "stopped": break
         time.sleep(0.2)
 
+
+
+@section("safe-mode")
+def sec_safe_mode():
     # safe mode: Landlock keeps commands' writes in the workspace, with no TCP (where the kernel has it)
-    sys.path.insert(0, os.path.join(HERE, ".."))
     import hobkin as hbk
     abi = hbk.landlock_abi()
     h = home("safe", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
@@ -1319,7 +1554,12 @@ try:
               and "read the log in `for-review/logs/` yourself" in open(d + "/context.jsonl").read())
         p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("inbox-front-desk")
+def sec_inbox_front_desk():
     # the front desk and a board's chat (the inbox): a message there is answered during a command, and posted back
+    fake_web()
     h = home("inboxdesk", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
              {"idle_prompt": None})
     os.makedirs(h + "/desk")
@@ -1336,8 +1576,13 @@ try:
           in open(d + "/context.jsonl").read())
     p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("inbox-deliver")
+def sec_inbox_deliver():
     # the board's chat like a terminal's (inbox deliver): listened to all the time, delivered at once, the reply
     # posted back; a note only marked read; mid-command, the front desk answers; and the live feed, secrets masked
+    fake_web()
     h = home("board2", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
              {"idle_prompt": None})
     os.makedirs(h + "/hb")
@@ -1387,7 +1632,12 @@ try:
           and any("<secret>" in l for l in lines), [l for l in lines if "token" in l])
     p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("board-old-setup")
+def sec_board_old_setup():
     # an agent that joined its board with an older hobkin is told, at start, how to set it up as this one does
+    fake_web()
     h = home("oldboard", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
              {"idle_prompt": None})
     os.makedirs(h + "/old")
@@ -1402,6 +1652,10 @@ try:
           open(d + "/out").read()[-600:])
     p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("heartbeat")
+def sec_heartbeat():
     # heartbeat: on duty (working, or a wake-up scheduled) prints to stdout; waiting for a message is silent
     h = home("beat", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
              {"heartbeat_seconds": 1, "idle_prompt": None})
@@ -1424,7 +1678,12 @@ try:
     check("[heartbeat] silent when paused", len(beats()) == n, beats()[-3:])
     p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("break-glass")
+def sec_break_glass():
     # break glass: lifted brakes, the timeline, extensions (by command and by config edit) alerted, --off ends properly
+    import hobkin as hbk; abi = hbk.landlock_abi()
     alerts_file = os.path.join(BASE, "glass-alerts.txt")
     h = home("glass", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
              {"idle_prompt": None, "alert_command": f'echo "$HOBKIN_ALERT" >> {alerts_file}',
@@ -1509,6 +1768,10 @@ try:
           r.returncode != 0 and "isn't valid JSON" in r.stderr and "Traceback" not in r.stderr
           and open(h + "/broken/config.json").read() == '{"safe_mode": true,', r.stderr)
 
+
+
+@section("break-glass-budget")
+def sec_break_glass_budget():
     # break glass has its own budget: an incident's spending doesn't pause the agent afterwards
     h = home("glassbudget", {"api": "openai", "base_url": "http://127.0.0.1:48702/v1", "model": "fake-costly", "key_env": "TESTKEY"},
              {"daily_budget_usd": 1.0, "idle_prompt": None})
@@ -1523,6 +1786,10 @@ try:
     check("[glass budget] and afterwards it isn't paused for it", "daily budget used up" not in open(d + "/out").read())
     p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("own-tools")
+def sec_own_tools():
     # its own tools: work/tools/NAME/ with tool.json and an executable run; offered (here in the OpenAI shape), called, broken ones explained
     h = home("owntools", {"api": "openai", "base_url": "http://127.0.0.1:48702/v1", "model": "fake", "key_env": "TESTKEY"}, {"idle_prompt": None})
     p, aid, d = start(h)
@@ -1546,6 +1813,10 @@ try:
           and "tools/hold: not offered: that's the name of a built-in tool" in sysp and "tools/noexec: not offered: it has no executable `run`" in sysp, sysp[-900:])
     p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("stash-file")
+def sec_stash_file():
     # An agent stashes itself into a file (as break glass's salvage does): no secrets, and it starts anywhere
     h = home("pack", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY",
                       "headers": {"X-Auth": "header-secret"}}, {"idle_prompt": None})
@@ -1596,7 +1867,12 @@ try:
     finally:
         subprocess.run([sys.executable, top + "/hobkin.py", "send", aid, "/stop"], env=renv)
 
+
+
+@section("shared-incident")
+def sec_shared_incident():
     # a shared incident: --with joins them; each sees the other's work; a teammate's hold stops a command once
+    import hobkin as hbk
     alerts_file = os.path.join(BASE, "team-alerts.txt")
     h = home("team", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
              {"idle_prompt": None, "alert_command": f'echo "$HOBKIN_ALERT" >> {alerts_file}'})
@@ -1654,6 +1930,10 @@ try:
     check("[watch] with no one named: whoever is in break-glass mode", "fixer" in r.stdout and " SALVAGE " not in r.stdout, r.stdout)
     pf.send_signal(signal.SIGTERM); ps.send_signal(signal.SIGTERM); pf.wait(10); ps.wait(10)
 
+
+
+@section("max-tokens")
+def sec_max_tokens():
     # OpenAI style: max_tokens is sent only when the model's own entry sets max_output_tokens. Anthropic style
     # always sends it (the API requires it): the entry's, else 32000, capped at what the API says (the fake: 4096).
     # A top-level max_output_tokens isn't used, and says so. An Anthropic base_url ending in /v1 has it dropped.
@@ -1673,6 +1953,10 @@ try:
               {k: v for k, v in body.items() if k != "messages" and k != "tools" and k != "system"})
         p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("replies")
+def sec_replies():
     # an empty reply is asked again, never shown as "(no reply)"
     h = home("replies", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
              {"idle_prompt": None})
@@ -1707,7 +1991,7 @@ try:
         os.execv(sys.executable, [sys.executable, HOB, "chat"])          # no name: the only one running
     buf = b""
     def pump(until, t=20):
-        global buf
+        nonlocal buf
         end = time.time() + t
         while time.time() < end and not until(buf):
             if select.select([fd], [], [], 0.2)[0]:
@@ -1730,6 +2014,10 @@ try:
     os.write(fd, b"\x04"); os.waitpid(pid, 0)
     p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("model-while-limited")
+def sec_model_while_limited():
     # /model while rate limited: it switches now, instead of waiting the limit out first
     mock(48706, 100000)
     h = home("ratemodel", {"api": "anthropic", "base_url": "http://127.0.0.1:48706", "model": "fake", "key_env": "TESTKEY"},
@@ -1742,6 +2030,10 @@ try:
           and json.load(open(d + "/state.json"))["model"].startswith("n "), open(d + "/out").read()[-500:])
     p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("chat-several")
+def sec_chat_several():
     # hobkin chat with several running: an idle one, and it says who else is running
     h = home("pick", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"}, {"idle_prompt": None})
     p1, a1, d1 = start(h, "alpha"); p2, a2, d2 = start(h, "beta")
@@ -1762,6 +2054,10 @@ try:
     check("[purge] stops the running agents and deletes the folder", not os.path.exists(h) and "alpha: stopped" in r.stdout
           and "beta: stopped" in r.stdout and p1.returncode is not None and p2.returncode is not None, r.stdout + r.stderr)
 
+
+
+@section("notify")
+def sec_notify():
     # notify: a tool offered only when alert_command is set, rate-limited so it can't flood
     notify_log = os.path.join(BASE, "notify.txt")
     h = home("notify", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
@@ -1789,6 +2085,10 @@ try:
     check("[notify] no alert_command: no notify tool", "notify" not in [t["name"] for t in body2["tools"]])
     p2.send_signal(signal.SIGTERM); p2.wait(10)
 
+
+
+@section("host")
+def sec_host():
     # host: the agent works on another machine over ssh (a stand-in ssh here: another "home", none of our environment)
     remote_home = os.path.join(BASE, "remote-home")
     fake_ssh = f"{sys.executable} {os.path.join(HERE, 'fake_ssh.py')}"
@@ -1853,6 +2153,10 @@ try:
     check("[host] ...and does once its account is named as the limit", "that account's own permissions" in open(d + "/out").read())
     p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("sessions")
+def sec_sessions():
     # sessions: an interactive program that stays running between calls (a REPL here; gdb works the same way)
     h = home("sess", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
              {"idle_prompt": None})
@@ -1901,7 +2205,12 @@ try:
           r[:300])
     p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("brownies")
+def sec_brownies():
     # brownies: fully autonomous agents on the default model (not the spawner's own), reporting back as messages
+    import hobkin as hbk
     h = home("brownie", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
              {"idle_prompt": None, "models": {
                  "m": {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
@@ -1931,6 +2240,10 @@ try:
     check("[brownie] wait: true holds the step until its report", "waited for this one" in json.dumps(last_results(d)))
     p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("subgoals")
+def sec_subgoals():
     # sub-goals: new work folds into the open goal instead of replacing it; revise reshapes it, keeping what's done
     h = home("subgoals", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
              {"idle_prompt": None})
@@ -1966,7 +2279,12 @@ try:
     r = goal({"revise": {"drop": [1]}}, "Done steps stay done")
     p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("chores")
+def sec_chores():
     # chores: a standing job from a folder (settings, config, CHORE.md, tools, spells); its watch wakes it only when needed
+    import hobkin as hbk
     h = home("chores", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"})
     cenv = {**os.environ, "HOBKIN_HOME": h, "TESTKEY": "test-key"}
     chore = os.path.join(HERE, "chores", "demo")
@@ -2052,7 +2370,13 @@ try:
     for _ in range(50):
         if not hbk.is_running(d): break
         time.sleep(0.2)
+
+
+@section("safe-mode-data")
+def sec_safe_mode_data():
     # safe mode can let commands write in named data folders, and never in the home folder, a dot-folder or hobkin's own
+    import hobkin as hbk; abi = hbk.landlock_abi()
+    yard = os.path.join(BASE, "yard"); os.makedirs(yard, exist_ok=True)     # (chores' folder, swept)
     check("[safe] write folders: data folders only", hbk.safe_write_dirs([yard]) == ([os.path.realpath(yard)], None)
           and hbk.safe_write_dirs(["~"])[1] and hbk.safe_write_dirs(["~/.config"])[1] and hbk.safe_write_dirs(["/"])[1]
           and hbk.safe_write_dirs([hbk.HOME])[1] and hbk.safe_write_dirs([os.path.join(BASE, "nowhere")])[1])
@@ -2074,6 +2398,10 @@ try:
         check("[safe] a write folder that's a way out (a dot-folder) stops the agent from starting", r.returncode != 0
               and "won't let commands write in ~/.config" in r.stderr, r.stderr)
 
+
+
+@section("services")
+def sec_services():
     # systemd user services (only where a user session exists; skipped on CI runners)
     if subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True).returncode == 0:
         h = home("svc", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake",
@@ -2113,6 +2441,10 @@ try:
             subprocess.run(["systemctl", "--user", "daemon-reload"])
     else:
         print("SKIP [service] no systemd user session here")
+
+
+@section("model-two-services")
+def sec_model_two_services():
     # The same model on two services: /model NAME @SERVICE picks the service, and never mistakes one for the other
     h = home("services", {"api": "openai", "base_url": "http://127.0.0.1:48702/v1", "model": "fake", "key_env": "TESTKEY"},
              {"idle_prompt": None})
@@ -2137,6 +2469,10 @@ try:
     say(d, "/model fake @nowhere"); wait_for(d, "no service matches 'nowhere'", 20)
     check("[model] a service that matches nothing says what there is", "localhost:48702" in open(d + "/out").read().split("no service matches")[-1])
     p.send_signal(signal.SIGTERM); p.wait(10)
+
+
+@section("model-404")
+def sec_model_404():
     # A model the OpenAI-style endpoint doesn't know (404): tried the Anthropic way on the same host, once
     h = home("style404", {"api": "openai", "base_url": "http://127.0.0.1:48702/v1", "model": "fake-messages-only", "key_env": "TESTKEY"},
              {"idle_prompt": None})
@@ -2153,17 +2489,12 @@ try:
           and json.load(open(d + "/config.json"))["models"][json.load(open(d + "/config.json"))["model"]]["api"] == "anthropic", out[-800:])
     p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("drive")
+def sec_drive():
     # A model that stops early (says what it'll do next, then stops): without drive it gets one "carry on"; /drive
     # pushes it on every time with a tool call required, until the goal's steps are all ticked, then turns off
-    def st_of(d): return json.load(open(d + "/state.json"))
-    def until(cond, t=30):
-        end = time.time() + t
-        while time.time() < end:
-            try:
-                if cond(): return True
-            except (OSError, ValueError, KeyError): pass
-            time.sleep(0.2)
-        return False
     for api, port in (("anthropic", 48701), ("openai", 48702)):
         base = f"http://127.0.0.1:{port}" + ("/v1" if api == "openai" else "")
         h = home(f"drive-{api}", {"api": api, "base_url": base, "model": "fake", "key_env": "TESTKEY"}, {"idle_prompt": None})
@@ -2226,14 +2557,12 @@ try:
     check("[drive] /status says whether it's driving, and why", "drive: on" in r.stdout and "the model's config" in r.stdout, r.stdout[-400:])
     p.send_signal(signal.SIGTERM); p.wait(10)
 
+
+
+@section("free-mode")
+def sec_free_mode():
     # --- free mode (the default outside these tests): no rails, room made gently, forks, the guided switch, rate limits
     mock(48761, 16000); mock(48762, 100000); mock(48764, 100000); mock(48765, 100000)
-    def free_home(name, port=48762, extra=None, model_extra=None):
-        return home(name, {"api": "anthropic", "base_url": f"http://127.0.0.1:{port}", "model": f"fake{port}",
-                           "key_env": "TESTKEY", "max_output_tokens": 200, **(model_extra or {})},
-                    {"guided": False, "field_lore": False, **(extra or {})})
-    ctxt = lambda d: open(d + "/context.jsonl").read()
-    outt = lambda d: open(d + "/out").read()
     p, a, d = start(free_home("free"))
     say(d, 'noplan-call: write_file {"path": "x.txt", "content": "hi"}')
     until(lambda: "Done. Output was" in outt(d) or "echo:" in outt(d))
@@ -2283,7 +2612,13 @@ try:
     check("[gap] after 8 hours away, the first message says to check open items; once",
           ctxt(d).count("Before you lean on the open items") == 1, ctxt(d)[-500:])
     p.send_signal(signal.SIGTERM); p.wait(10)
+
+
+@section("buckets")
+def sec_buckets():
     # rate limits: buckets drain one model, then the next; no ping-pong home
+    import hobkin as hb
+    mock(48762, 100000); mock(48764, 100000); mock(48765, 100000)
     bucket = {"rate_limit": {"bucket": 30, "refill_per_minute": 60}}
     hk_ = os.path.join(BASE, "bk"); os.makedirs(hk_ + "/_shared", exist_ok=True)
     mm = lambda port: {"api": "anthropic", "base_url": f"http://127.0.0.1:{port}", "model": f"fake{port}", "key_env": "TESTKEY",
@@ -2321,7 +2656,12 @@ try:
         check("[pane] a pane that isn't there is refused at once", until(lambda: "No pane '%9999'" in ctxt(d), 15))
         p.send_signal(signal.SIGTERM); p.wait(10)
         subprocess.run(["tmux", "kill-session", "-t", "hobkin-test-pane"])
+
+
+@section("friction")
+def sec_friction():
     # friction found playing the model (0.8.3): hobkin's own messages aren't a person's, scripts run, idle /compact
+    mock(48762, 100000)
     p, a, d = start(free_home("friction"), GIT_CONFIG_GLOBAL="/nonexistent")   # no identity of its own here
     with open(d + "/queue", "a") as f:
         f.write(json.dumps("[from hobkin: a chore for you: dust the shelves]") + "\n")
@@ -2349,6 +2689,10 @@ try:
     say(d, "/status"); wait_for(d, "context:")
     check("[status] /status reads as words", "drive: off" in outt(d), outt(d)[-300:])
     p.send_signal(signal.SIGTERM); p.wait(10)
+
+
+@section("mcp", apis=False)
+def sec_mcp():
     # hobkin mcp: the goal and reminders for another harness's agent, and its pushes (Claude Code, say)
     h = os.path.join(BASE, "harness"); d = os.path.join(h, "kin"); os.makedirs(d)
     json.dump({"status": "idle", "session": "s1"}, open(d + "/state.json", "w"))
@@ -2388,8 +2732,14 @@ try:
           odd["isError"] and "no field colour" in odd["content"][0]["text"] and "message (required)" in odd["content"][0]["text"]
           and "soon" not in read_or_empty(d + "/reminders.json"), odd)
     mp.kill()
+
+
+@section("invalid-requests", apis=False, final=True)
+def sec_invalid_requests():
     check("no invalid requests at all", "INVALID" not in open(LOG).read(), [l for l in open(LOG) if "INVALID" in l][:3])
-finally:
+
+
+def cleanup():
     for p in procs:
         if p.poll() is None: p.kill()
     for pid in [x for x in os.listdir("/proc") if x.isdigit()]:     # agents and brownies started in the background
@@ -2400,5 +2750,25 @@ finally:
         except (OSError, ValueError):
             pass
     shutil.rmtree(BASE, ignore_errors=True)
+
+
+ap = argparse.ArgumentParser(description="hobkin's end-to-end tests (see the docstring at the top)")
+ap.add_argument("--only", action="append", default=[], metavar="WORD",
+                help="run the sections whose name or check tags contain WORD (and what they need); repeat, or WORD,WORD")
+ap.add_argument("--list", action="store_true", help="list the sections, their check tags and what they need, and exit")
+args = ap.parse_args()
+words = [w.strip().lower() for a in args.only for w in a.split(",") if w.strip()]
+if args.list:
+    for s in SECTIONS:
+        print(f"{s.name:22} {' '.join(s.tags)}" + (f"   (needs {', '.join(s.needs)})" if s.needs else ""))
+    shutil.rmtree(BASE, ignore_errors=True); sys.exit(0)
+chosen = chosen_sections(words)
+if not chosen:
+    print(f"no section matches {', '.join(words)} (--list shows them)", file=sys.stderr)
+    shutil.rmtree(BASE, ignore_errors=True); sys.exit(2)
+try:
+    run_sections(chosen, not words)
+finally:
+    cleanup()
 print("FAILED" if failed else "ALL PASSED")
 sys.exit(1 if failed else 0)
