@@ -520,6 +520,11 @@ default; the agent can ask for any longer timeout on a command),
 - **`write_file`** writes a whole file. **`edit_file`** replaces one exact piece
   of text. The text goes in as is, with no shell quoting, which is where smaller
   models most often go wrong.
+  - `write_file` won't replace a file the agent hasn't read, or one that's changed
+    since it last did (another agent, a brownie or a person working on it): it
+    says so, and the agent reads it first. Its own memory and blooper reel are
+    exempt (they're in its prompt). `edit_file` needs no read: its exact text is
+    the check.
   - A file that starts with `#!` is made executable as it's written: a script (or
     an own tool's `run`) runs straight away, with no `chmod` round trip.
   - Errors are written to help: "appears 2 times (lines 3, 5)", or the closest

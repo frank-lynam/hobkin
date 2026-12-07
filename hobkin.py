@@ -85,7 +85,7 @@ message. Or run the file directly: python3 hobkin.py ... More: https://github.co
 
 from __future__ import annotations
 
-__version__ = "0.8.8"
+__version__ = "0.8.9"
 
 import email.utils
 import base64
@@ -583,7 +583,8 @@ TOOLS = [
          "required": ["path"]}},
     {"name": "write_file",
      "description": ("Create a file, or replace everything in it, with exactly the text you give (no escaping "
-                     "needed). Folders are created as needed."),
+                     "needed). Folders are created as needed. To replace a file that exists, read_file it first: "
+                     "hobkin refuses to overwrite one you haven't read, or one that's changed since you did."),
      "input_schema": {"type": "object", "properties": {
          "path": {"type": "string"},
          "content": {"type": "string", "description": "The whole new content of the file."}},
@@ -2787,6 +2788,7 @@ class Agent:
         self.safe_remote = False           # safe mode on a host: its limits are that account's permissions
         self.rtools = (0.0, None)          # the host's tools/ listing, cached briefly
         self.sessions = {}                 # the session tool's running programs, by id
+        self.seen = {}                     # files as the agent last saw them (path: content hash): write_file's guard
         self.watched = 0.0                 # when wake.command last ran (0: run it as soon as it's idle)
         self.wake_backoff = 0.0
         self.wake_last = ("", 0.0)         # the last answer delivered, and when (the same one isn't sent twice soon)
@@ -5336,6 +5338,7 @@ class Agent:
         data = self.fs_read(full)
         if b"\0" in data[:8000]:
             return f"{full} is a binary file ({len(data)} bytes); not shown.", True
+        self.seen[full] = hashlib.sha256(data).hexdigest()
         lines = data.decode(errors="replace").splitlines()
         start = max(1, int(offset or 1))
         count = max(1, int(limit or 400))
@@ -5357,7 +5360,17 @@ class Agent:
         if kind == "d":
             return f"{full} is a folder.", True
         existed = kind == "f"
+        if existed and os.path.dirname(full) != self.dir.rstrip("/"):    # (its own memory and reel: it knows them)
+            now = hashlib.sha256(self.fs_read(full)).hexdigest()
+            if full not in self.seen:
+                return (f"{full} already exists and you haven't read it: read_file it first, so nothing in it is lost "
+                        "by accident (it may be someone else's work), then write it whole, or use edit_file."), True
+            if self.seen[full] != now:
+                self.seen[full] = None
+                return (f"{full} has changed since you last read it (someone or something else is working on it): "
+                        "read_file it again before replacing it, or use edit_file."), True
         self.fs_write(full, content.encode())
+        self.seen[full] = hashlib.sha256(content.encode()).hexdigest()
         n = content.count("\n") + (0 if content.endswith("\n") or not content else 1)
         note = ""
         if content.startswith("#!"):                   # a script (an own tool's `run`, say): runnable straight away
@@ -5396,6 +5409,7 @@ class Agent:
         first = text.index(old)
         text = text.replace(old, new) if replace_all else text.replace(old, new, 1)
         self.fs_write(full, text.encode())
+        self.seen[full] = hashlib.sha256(text.encode()).hexdigest()
         # Show the result around the (first) change, so it can be checked
         lines = text.splitlines()
         at = text.count("\n", 0, first)

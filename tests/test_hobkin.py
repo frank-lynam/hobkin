@@ -575,6 +575,17 @@ def sec_files():
     call("edit_file", {"path": "$HOBKIN_MEMORY", "old_text": "nothing", "new_text": "x"}, "The file is empty")
     call("write_file", {"path": "$HOBKIN_MEMORY", "content": "Current task: test\n"}, "Replaced ")
     check("[files] $HOBKIN_MEMORY path works", open(d + "/MEMORY.md").read() == "Current task: test\n")
+    # write_file won't overwrite a file it hasn't read, or one that changed since it read it (someone else's work)
+    open(d + "/work/t/theirs.txt", "w").write("someone else's lines\n")
+    call("write_file", {"path": "t/theirs.txt", "content": "mine\n"}, "you haven't read it")
+    call("read_file", {"path": "t/theirs.txt"}, "someone else's lines")
+    open(d + "/work/t/theirs.txt", "a").write("and one more, just now\n")
+    call("write_file", {"path": "t/theirs.txt", "content": "mine\n"}, "has changed since you last read it")
+    check("[files] write_file won't overwrite a file unread, or changed since it was read",
+          open(d + "/work/t/theirs.txt").read() == "someone else's lines\nand one more, just now\n")
+    call("read_file", {"path": "t/theirs.txt"}, "and one more, just now")
+    call("write_file", {"path": "t/theirs.txt", "content": "mine\n"}, "theirs.txt (1 lines)")
+    check("[files] ...and does once it has read the file as it is", open(d + "/work/t/theirs.txt").read() == "mine\n")
     # images: an image result reaches an OpenAI-style API as a user message after the tool result
     import base64 as _b64
     png = _b64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==")
