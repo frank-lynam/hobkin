@@ -2738,14 +2738,17 @@ def sec_mcp():
     # remind when: a watch fires with the command's output the first time it succeeds; one that never does gives up,
     # waking it too (a watch never goes quiet)
     flag = os.path.join(d, "flag")
-    rpc(9, "tools/call", {"name": "remind", "arguments": {"message": "the flag is up", "when": f"test -f {flag} && echo flag says hi", "every": "10s"}})
+    rpc(9, "tools/call", {"name": "remind", "arguments": {"message": "the flag is up", "when": f"test -f {flag} && echo flag says hi", "every": "10s", "in": "10m"}})
     rpc(10, "tools/call", {"name": "remind", "arguments": {"message": "never mind", "when": "echo still no; false", "every": "10s", "in": "1s"}})
-    tooquick = rpc(11, "tools/call", {"name": "remind", "arguments": {"message": "x", "when": "true", "every": "2s"}})["result"]
+    tooquick = rpc(11, "tools/call", {"name": "remind", "arguments": {"message": "x", "when": "true", "every": "2s", "in": "5m"}})["result"]
+    nodeadline = rpc(12, "tools/call", {"name": "remind", "arguments": {"message": "x", "when": "true"}})["result"]
     open(flag, "w").close()
     q = lambda: read_or_empty(d + "/queue")
     check("[mcp] remind when: fires with the command's output once it succeeds; gives up on time with the last output; checks no faster than 10s",
           until(lambda: "flag says hi" in q() and "gave up" in q(), 30) and "the flag is up" in q() and "still no" in q()
           and tooquick["isError"] and "10s" in tooquick["content"][0]["text"], [q()[-600:], tooquick])
+    check("[mcp] remind when: a watch must say when to give up (no default deadline)",
+          nodeadline["isError"] and "`in` or `at`" in nodeadline["content"][0]["text"], nodeadline)
     mp.kill()
 
 

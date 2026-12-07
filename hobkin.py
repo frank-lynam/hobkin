@@ -604,9 +604,11 @@ TOOLS = [
                      "\"09:00\" for the next 9 o'clock, \"tomorrow 09:00\"), and optionally `every` to repeat (at least "
                      "5m). Use it instead of waiting in bash, then end your turn. The reply says exactly when it will fire. "
                      "To wake when something happens rather than at a time, give `when`: a shell command, run every "
-                     "`every` (default 1m), that fires the reminder with its output the first time it exits 0; `in`/`at` "
-                     "is then when to give up (default 24h), which wakes you too. Make it succeed on every ending, "
-                     "not just the good one (a CI run that failed is finished too)."),
+                     "`every` (default 1m), that fires the reminder with its output the first time it exits 0, and `in` or "
+                     "`at` (required): when it should have happened by. Giving up wakes you too, so pick a deadline "
+                     "near how long the thing should take (a CI run: its usual time plus a bit), not a generous one. "
+                     "Make it succeed on every ending, not just the good one (a CI run that failed is finished too); "
+                     "run it by hand once first."),
      "input_schema": {"type": "object", "properties": {
          "message": {"type": "string", "description": "What to tell yourself: what to check or do, with any ids or paths."},
          "in": {"type": "string"}, "at": {"type": "string"}, "every": {"type": "string"},
@@ -5641,13 +5643,18 @@ class Agent:
                 + (f", then every {inp['every']}" if every else "") + f". It's now {when_text(now_t)}.{hint}"), False
 
     def remind_when(self, inp: dict, message: str, data: dict, now_t: float) -> ToolResult:
-        """A watch: `when` is run every `every` (default 1m) until it exits 0 or `in`/`at` (default 24h) passes."""
+        """A watch: `when` is run every `every` (default 1m) until it exits 0 or `in`/`at` passes. The deadline has
+        no default: a check that can never succeed (a typo, a wrong id) is only caught when it gives up, so whoever
+        sets it picks when it should have happened by."""
         try:
             every = parse_duration(inp["every"]) if inp.get("every") else 60.0
             if inp.get("in") and inp.get("at"):
                 return "Give either `in` or `at` (when to give up), not both.", True
-            until = (now_t + parse_duration(inp["in"]) if inp.get("in") else parse_at(inp["at"], now_t) if inp.get("at")
-                     else now_t + 86400)
+            if not inp.get("in") and not inp.get("at"):
+                return ("A watch needs `in` or `at`: when it should have happened by. Pick it from how long the thing "
+                        "should take (a CI run: its usual time plus a bit); giving up wakes you, so a wrong check is "
+                        "caught then.", True)
+            until = now_t + parse_duration(inp["in"]) if inp.get("in") else parse_at(inp["at"], now_t)
         except ValueError as e:
             return f"{e}. It's now {when_text(now_t)}.", True
         if every < 10:

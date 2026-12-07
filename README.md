@@ -1011,9 +1011,10 @@ then its own text.
 A reminder can wait for something to happen instead: `when` is a shell
 command, run every `every` (default 1m, at least 10s; sandboxed like any
 command, on the host if there is one), and the reminder fires with what the
-command printed the first time it exits 0. `in` or `at` is then when to give
-up (default 24h); giving up wakes the agent too, with the last output, so a
-watch never goes quiet. Write the command to succeed on every ending: `gh run
+command printed the first time it exits 0. `in` or `at` is required: when it
+should have happened by. Giving up wakes the agent too, with the last output, so a
+watch never goes quiet, and a check that can never succeed (a typo, a wrong id) is
+caught at the deadline rather than a day later. Write the command to succeed on every ending: `gh run
 view 123 --json status -q .status | grep -qx completed` fires for a failed run
 as well as a passing one.
 
