@@ -341,6 +341,9 @@ are; if it's left out and there's only one model, that one is used.
 - **A model the OpenAI-style endpoint doesn't know** (a 404) is tried once the Anthropic way on the same host
   (`/v1` dropped). If the host offers it there, the agent switches and says so; otherwise it goes on to
   `fallback_models`, or pauses.
+- `note` (optional): what the model is good for, in a few words ("strong: reviews,
+  design, tricky bugs"; "cheap and quick: legwork"). Agents see it when they pick a
+  model for a brownie.
 - `drive` (optional): `true` for a model that keeps stopping mid-task (some
   self-hosted or gateway models emit end-of-turn too early). It's always driven,
   as with `/drive`: pushed on whenever it stops with its goal unfinished, with a
@@ -589,12 +592,19 @@ default; the agent can ask for any longer timeout on a command),
     `_shared/config.json`), not the spawning agent's own, so you can run the main
     agent on a big model and brownies on a cheaper default.
     `"brownie": {"model": "cheap"}` in config overrides it; `"timeout"` caps each
-    one (default `30m`) and `"max"` how many run at once (default 3).
+    one (default `30m`) and `"max"` how many run at once (default 3). The agent can
+    pick another of the configured models for the job (`"model": "big"`: a strong
+    one for a review or a tricky bug), and a wrong name lists them with their
+    `note`s and where their rate limits stand. Left to the default, a model that's
+    rate-limited right now gives way to whichever has the most left, the way a
+    limited agent switches.
   - **Same machine, same rules:** it inherits the host, safe mode, secrets and
     settings, and break-glass mode if one is on. It doesn't get the agent's chores,
     wake-ups or board.
   - **What it does:** it can't ask questions, so it decides and says what it
-    assumed. It ends with a `REPORT:`, which is what comes back, with its cost.
+    assumed. It ends with a `REPORT:`, which is what comes back, with its cost and
+    the files it wrote or edited with its file tools (its shell commands can
+    change files too: the report says how many it ran), so a clobbered file shows.
   - **Forks:** `"fork": true` sends a copy of the agent itself: it starts with the
     whole conversation so far (and a copy of its memory and reel), on the agent's
     own model, and works its task in parallel, told to leave everything else to the

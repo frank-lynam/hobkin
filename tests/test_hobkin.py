@@ -2242,6 +2242,30 @@ def sec_brownies():
     # the result lands just after the log line (wait for the result itself: the call's own task has the words too)
     until(lambda: "waited for this one" in json.dumps(last_results(d)), 20)
     check("[brownie] wait: true holds the step until its report", "waited for this one" in json.dumps(last_results(d)))
+    # the agent picks its model for the job; the report lists the files it wrote or edited
+    task = 'call: write_file {"path": "made.txt", "content": "hi"}'
+    say(d, "call: brownie " + json.dumps({"task": task, "wait": True, "model": "m"}))
+    wait_for(d, "brownie> #3 done", 60)
+    until(lambda: "made.txt" in json.dumps(last_results(d)), 20)
+    check("[brownie] the agent can pick its model; the report lists the files it wrote",
+          json.load(open(os.path.join(d, "brownies", "boss-brownie-3", "state.json")))["model"].startswith("m ")
+          and "made.txt (wrote)" in json.dumps(last_results(d)), json.dumps(last_results(d))[:500])
+    # left to the default, a rate-limited everyday model gives way to the one with the most left
+    old_shared, hbk.SHARED = hbk.SHARED, os.path.join(h, "_shared")
+    os.environ["TESTKEY"] = "test-key"                        # the agents' key: limits are per API, model and key
+    hbk.Model("everyday", {"api": "openai", "base_url": "http://127.0.0.1:48702/v1", "model": "fake",
+                           "key_env": "TESTKEY"}).block(time.time() + 600)
+    say(d, 'call: brownie {"task": "REPORT: dodged", "wait": true}')
+    wait_for(d, "brownie> #4 done", 60)
+    check("[brownie] a rate-limited default gives way to the model with the most left",
+          json.load(open(os.path.join(d, "brownies", "boss-brownie-4", "state.json")))["model"].startswith("m "),
+          json.load(open(os.path.join(d, "brownies", "boss-brownie-4", "state.json")))["model"])
+    hbk.SHARED = old_shared
+    os.environ.pop("TESTKEY", None)
+    say(d, 'call: brownie {"task": "x", "model": "nope"}')
+    until(lambda: "no model 'nope'" in json.dumps(last_results(d)), 20)
+    check("[brownie] an unknown model lists the models and where their limits stand",
+          all(w in json.dumps(last_results(d)) for w in ("everyday", "fake via", "limited until")), json.dumps(last_results(d))[:500])
     p.send_signal(signal.SIGTERM); p.wait(10)
 
 
@@ -2745,7 +2769,7 @@ def sec_mcp():
     # remind when: a watch fires with the command's output the first time it succeeds; one that never does gives up,
     # waking it too (a watch never goes quiet)
     flag = os.path.join(d, "flag")
-    rpc(9, "tools/call", {"name": "remind", "arguments": {"message": "the flag is up", "when": f"test -f {flag} && echo flag says hi", "every": "10s", "in": "10m"}})
+    setr = rpc(9, "tools/call", {"name": "remind", "arguments": {"message": "the flag is up", "when": f"test -f {flag} && echo flag says hi || {{ echo not yet; false; }}", "every": "10s", "in": "10m"}})["result"]
     rpc(10, "tools/call", {"name": "remind", "arguments": {"message": "never mind", "when": "echo still no; false", "every": "10s", "in": "1s"}})
     tooquick = rpc(11, "tools/call", {"name": "remind", "arguments": {"message": "x", "when": "true", "every": "2s", "in": "5m"}})["result"]
     nodeadline = rpc(12, "tools/call", {"name": "remind", "arguments": {"message": "x", "when": "true"}})["result"]
@@ -2754,6 +2778,8 @@ def sec_mcp():
     check("[mcp] remind when: fires with the command's output once it succeeds; gives up on time with the last output; checks no faster than 10s",
           until(lambda: "flag says hi" in q() and "gave up" in q(), 30) and "the flag is up" in q() and "still no" in q()
           and tooquick["isError"] and "10s" in tooquick["content"][0]["text"], [q()[-600:], tooquick])
+    check("[mcp] remind when: the check runs once as it's set, and the reply shows what it did",
+          "Run once now: exit code 1, printed: not yet" in setr["content"][0]["text"], setr)
     check("[mcp] remind when: a watch must say when to give up (no default deadline)",
           nodeadline["isError"] and "`in` or `at`" in nodeadline["content"][0]["text"], nodeadline)
     mp.kill()

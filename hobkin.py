@@ -85,7 +85,7 @@ message. Or run the file directly: python3 hobkin.py ... More: https://github.co
 
 from __future__ import annotations
 
-__version__ = "0.8.7"
+__version__ = "0.8.8"
 
 import email.utils
 import base64
@@ -329,7 +329,7 @@ MODEL_TYPES = {"api": str, "base_url": str, "model": str, "key_env": (str, type(
                "context_tokens": (int, type(None)), "requests_per_minute": (int, float, type(None)), "headers": dict,
                "max_output_tokens": (int, type(None)), "prompt_cache": (bool, type(None)),
                "thinking": (str, int, dict, type(None)), "effort": (str, type(None)), "extra_body": dict,
-               "drive": (bool, type(None)), "guided": (bool, type(None)), "rate_limit": (dict, type(None))}
+               "drive": (bool, type(None)), "guided": (bool, type(None)), "rate_limit": (dict, type(None)), "note": (str, type(None))}
 
 
 DEFAULT_AGENTS_MD = """# How you are
@@ -690,6 +690,10 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {
          "task": {"type": "string", "description": "The whole job: what to do, where, what done looks like, and exactly what to report back."},
          "wait": {"type": "boolean", "description": "Wait for its report instead of carrying on (default false)."},
+         "model": {"type": "string", "description": ("Which of your config's models it runs on, picked for the job: a "
+                   "strong one for judgment (a review, a design, a tricky bug), the everyday one for legwork. Leave it out "
+                   "for the everyday one, or whichever has the most left if that's rate-limited. An unknown name lists the "
+                   "models and where their rate limits stand.")},
          "fork": {"type": "boolean", "description": ("Send a copy of yourself instead: it starts with everything you know "
                   "(this whole conversation, your memory), on your own model, and works the task in parallel with you. "
                   "For a second approach, a risky experiment, or half of a job that splits. Costs as much context as "
@@ -4268,7 +4272,8 @@ class Agent:
             "fetch_url": lambda: self.fetch_url(s("url"), inp.get("offset"), inp.get("limit"), inp.get("save_as")),
             "web_search": lambda: self.web_search(s("query")),
             "session": lambda: self.tool_session(inp),
-            "brownie": lambda: self.tool_brownie(s("task"), bool(inp.get("wait")), bool(inp.get("fork"))),
+            "brownie": lambda: self.tool_brownie(s("task"), bool(inp.get("wait")), bool(inp.get("fork")),
+                                                 str(inp.get("model") or "") or None),
             **({"pane": lambda: self.tool_pane(inp)} if self.panes_ok() else {}),
             **({"hold": lambda: self.tool_hold(inp)} if self.glass and self.glass.get("incident") else {}),
             **({"notify": lambda: self.tool_notify(s("message"))} if self.cfg.get("alert_command") else {}),
@@ -4903,23 +4908,39 @@ class Agent:
             self.session_end(n)
 
     # --- brownies: fully autonomous agents for small, well-scoped jobs (the brownie tool)
-    def brownie_model(self) -> str:
-        """brownie.model if set; else the default model for hobkins in general (_shared/config.json's "model"),
-        not this agent's own: run the main agent on a big model and its brownies on the everyday one."""
+    def brownie_model(self, wanted: str | None = None) -> str:
+        """The agent's pick (wanted: it knows the job); else brownie.model if set; else the default model for hobkins in
+        general (_shared/config.json's "model"), not this agent's own: run the main agent on a big model and its
+        brownies on the everyday one. Unless it was picked, a default that's rate-limited right now gives way to
+        whichever model has the most left, the way a limited agent switches."""
+        if wanted:
+            return wanted
         conf = self.cfg.get("brownie") or {}
         shared = read_json(os.path.join(SHARED, "config.json"), {}).get("model")
-        for name in (conf.get("model"), shared, self.model.name):
-            if name and name in self.cfg["models"]:
-                return name
-        return self.model.name
+        name = next((n for n in (conf.get("model"), shared) if n and n in self.cfg["models"]), self.model.name)
+        if not self.freshest([name]):                # limited: the freshest of the rest
+            other = self.freshest([self.cfg.get("model")] + list(self.cfg.get("fallback_models") or [])
+                                  + list(self.cfg["models"]), skip=name)
+            if other:
+                return other.name
+        return name
 
-    def brownie_start(self, task: str, write: list[str] | None = None,
-                      fork: bool = False) -> tuple[int, str, str, subprocess.Popen]:
+    def models_text(self) -> str:
+        """Each configured model and where its rate limits stand: what the agent picks a brownie's model from."""
+        rows = []
+        for name, mc in self.cfg["models"].items():
+            m = Model(name, mc)
+            rows.append(f"- {m.describe()}: " + ("; ".join(m.limit_bits()) or "no limits seen")
+                        + (f". {mc['note']}" if mc.get("note") else ""))
+        return "\n".join(rows)
+
+    def brownie_start(self, task: str, write: list[str] | None = None, fork: bool = False,
+                      model: str | None = None) -> tuple[int, str, str, subprocess.Popen]:
         """A brownie: its own home in brownies/ (not one of your agents), the same host, safe mode, secrets and
         settings (and an open incident), none of this agent's chores, wake-ups or board. The task is its first message.
         A fork instead starts with this agent's whole conversation (and a copy of its memory and reel), on this
         agent's own model, the task given as the answer to the call that made it."""
-        name = self.model.name if fork else self.brownie_model()
+        name = self.model.name if fork else self.brownie_model(model)
         n = self.state["next_brownie"] = self.state.get("next_brownie", 0) + 1
         home, cid = self.p("brownies"), f"{self.id}-brownie-{n}"
         cd = os.path.join(home, cid)
@@ -4990,13 +5011,21 @@ class Agent:
             os.killpg(pid, signal.SIGKILL)
         except OSError:
             pass
-        said = []
+        said, touched, shells = [], {}, 0
         for line in read(os.path.join(cd, "context.jsonl")).splitlines()[1:]:
             m = json.loads(line)
             if m["role"] == "assistant":
                 text = "\n".join(b.get("text", "") for b in m["content"] if b.get("type") == "text").strip()
                 if text:
                     said.append(text)
+                for b in m["content"]:                 # what it changed: a clobbered file should show in the report
+                    if b.get("type") != "tool_use":
+                        continue
+                    if b.get("name") in ("write_file", "edit_file") and (b.get("input") or {}).get("path"):
+                        touched.setdefault(str(b["input"]["path"]), set()).add(
+                            "wrote" if b["name"] == "write_file" else "edited")
+                    elif b.get("name") == "bash":
+                        shells += 1
         report = next((t for t in reversed(said) if "REPORT:" in t), said[-1] if said else "")
         report = report[report.find("REPORT:") + 7:].strip() if "REPORT:" in report else report
         cost = read_json(os.path.join(cd, "state.json"), {}).get("spend_usd")
@@ -5004,18 +5033,27 @@ class Agent:
                 + (f", ${cost:.2f}" if cost else "") + f". Its whole transcript: {cd}/context.jsonl")
         self.log("brownie", f"#{n} " + ("stopped: " + reason if reason else "done"))
         self.timeline(f"brownie #{n} " + ("stopped: " + reason if reason else "reported"))
+        if touched or shells:
+            files = "; ".join(f"{path} ({', '.join(sorted(how))})" for path, how in list(touched.items())[:40])
+            head += ("\nFiles it " + ("wrote or edited: " + files + (f" (and {len(touched) - 40} more)" if len(touched) > 40
+                     else "") if touched else "changed with its file tools: none")
+                     + (f". It also ran {shells} shell command{'' if shells == 1 else 's'}, which may have changed others."
+                        if shells else "."))
         if not report:
             return head + "\n(it wrote no report)", True
         keep = int(self.cfg["output_limit"])
         return f"{head}\n\n{clip(report, keep // 2, keep // 2)}", bool(reason)
 
-    def tool_brownie(self, task: str, wait: bool, fork: bool = False) -> ToolResult:
+    def tool_brownie(self, task: str, wait: bool, fork: bool = False, model: str | None = None) -> ToolResult:
         conf = self.cfg.get("brownie") or {}
+        if model and model not in self.cfg["models"]:
+            return (f"There's no model {model!r}. The models, and where their rate limits stand:\n"
+                    + self.models_text()), True
         running = self.state.setdefault("brownies", {})
         if len([c for c in running.values() if not c.get("quiet")]) >= int(conf.get("max", 3)):
             return (f"{len(running)} brownies are already on jobs (the limit is {conf.get('max', 3)}): let one finish, "
                     "or do this yourself."), True
-        n, cd, name, proc = self.brownie_start(task, fork=fork)
+        n, cd, name, proc = self.brownie_start(task, fork=fork, model=model)
         timeout = parse_duration(str(conf.get("timeout") or "30m"))
         if not wait:                                 # it reports back as a message, like a background job
             running[str(n)] = {"dir": cd, "pid": proc.pid, "model": name, "started": time.time(), "timeout": timeout,
@@ -5667,9 +5705,13 @@ class Agent:
                               "every": str(inp.get("every") or "1m"), "until": fmt(until), "set": fmt(now_t),
                               "_due": now_t + every, "_every": every, "_until": until})
         self.save_reminders(data)
+        code, said = self.run_check(str(inp["when"]).strip(), 20)   # once now: a check that can't work shows it here
+        now = (f"Run once now: exit code {code}" + (f", printed: {clip(said, 300, 100)}" if said else ", printed nothing")
+               + (". It already succeeds, so it fires at the first check." if code == 0 else
+                  ". If that's not the not-yet answer you expect, fix it now (cancel it and set it again)."))
         return (f"Reminder #{rid} set: watching `{inp['when']}` every {span_text(every)}, first check "
                 f"{when_text(now_t + every)}; it fires with the command's output when it exits 0, or gives up "
-                f"{when_text(until)}. It's now {when_text(now_t)}."), False
+                f"{when_text(until)}. It's now {when_text(now_t)}.\n{now}"), False
 
     def run_check(self, command: str, timeout: float) -> tuple[int, str]:
         """(exit code, output) of a short command, sandboxed like any command (or on the host): watches and wakes."""
@@ -6208,17 +6250,12 @@ class Agent:
             return max(typical, guess), f"its limits have lasted about {span_text(typical)}", True
         return guess, "no reset time given, so guessing", True
 
-    def rotate(self, until: float, why: str) -> bool:
-        """The model's run out: switch to whichever of "model" and "fallback_models" has the most left (the fullest
-        bucket; without buckets, the one rested longest), and stay there until it runs out too, by which time the
-        first has refilled. A model with a bucket switches at once; one without, only when the wait is longer than
-        rate_limit_switch_after. True if it switched."""
-        after = self.cfg.get("rate_limit_switch_after")
-        if after is None or (not self.model.bucket() and until - time.time() < float(after)):
-            return False
+    def freshest(self, names: list, skip: str | None = None) -> "Model | None":
+        """Of these models (names from config), the one with the most left: the fullest bucket; without buckets, the
+        one rested longest. None if every one is limited right now."""
         best, best_score = None, -1.0
-        for name in dict.fromkeys([self.cfg.get("model")] + list(self.cfg.get("fallback_models") or [])):
-            if not name or name == self.model.name or name not in self.cfg["models"]:
+        for name in dict.fromkeys(names):
+            if not name or name == skip or name not in self.cfg["models"]:
                 continue
             other = Model(name, self.cfg["models"][name])
             if other.blocked_until() > time.time():
@@ -6236,6 +6273,17 @@ class Agent:
                 score = 1.0 if rest is None else min(1.0, rest / (other.typical_limit() or 3600))
             if score > best_score:
                 best, best_score = other, score
+        return best
+
+    def rotate(self, until: float, why: str) -> bool:
+        """The model's run out: switch to whichever of "model" and "fallback_models" has the most left (the fullest
+        bucket; without buckets, the one rested longest), and stay there until it runs out too, by which time the
+        first has refilled. A model with a bucket switches at once; one without, only when the wait is longer than
+        rate_limit_switch_after. True if it switched."""
+        after = self.cfg.get("rate_limit_switch_after")
+        if after is None or (not self.model.bucket() and until - time.time() < float(after)):
+            return False
+        best = self.freshest([self.cfg.get("model")] + list(self.cfg.get("fallback_models") or []), skip=self.model.name)
         if not best:
             return False
         old, oldm = self.model.describe(), self.model
