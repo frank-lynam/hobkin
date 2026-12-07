@@ -542,7 +542,8 @@ default; the agent can ask for any longer timeout on a command),
     for a finished goal. Under drive, hobkin pushes every time (see `/drive`).
   - **Waiting:** `{"waiting": "the staging check"}` says it can't go on until
     someone or something acts. Nothing pushes it until a message or reminder
-    arrives.
+    gets it working again; one it only answers in words (a chat on the side)
+    leaves it waiting.
   - **Sub-goals:** when you ask for something mid-task, the agent doesn't drop
     its goal: `{"subgoal": ..., "why": ..., "steps": [...]}` (optionally
     `"before_step": N`) adds a sub-goal it works on first, shown in the goal

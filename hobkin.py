@@ -5467,7 +5467,8 @@ class Agent:
             self.save_state()
             self.log("goal", f"waiting for: {g['waiting']['for']}")
             return (f"Noted: waiting for {g['waiting']['for']}. hobkin won't push you on until a message or "
-                    "reminder comes in. Say where you're waiting, and end your turn."), False
+                    "reminder gets you working again (one you only answer in words leaves you waiting). Say where "
+                    "you're waiting, and end your turn."), False
         if inp.get("subgoal"):                        # a detour inside the goal, which stays as it was
             steps = [str(t) for t in inp.get("steps") or []]
             if not steps:
@@ -6530,7 +6531,9 @@ class Agent:
         self.turn_used_tools = self.wrap_up_sent = self.voice_sent = self.continue_sent = False   # a new turn
         self.announce_sent = self.after_report = self.single_sent = False
         self.single_run = 0
-        (self.state.get("goal") or {}).pop("waiting", None)                 # someone's said something: on we go
+        waiting = (self.state.get("goal") or {}).get("waiting")
+        if waiting:                        # someone's said something: on we go if it gets the agent working (below);
+            waiting["heard"] = True        # a chat it only answers in words leaves it waiting, so no push after
         self.turn_said, self.plan_checked, self.idle_compact_tried = "", False, False
         self.plan_carried = False
         last = self.state.get("last_step")
@@ -6700,6 +6703,9 @@ class Agent:
             self.save_state()
             return
         self.turn_used_tools = True
+        g = self.state.get("goal") or {}
+        if (g.get("waiting") or {}).get("heard") and any(b.get("name") != "say" for b in calls):
+            g.pop("waiting", None)                     # a message got it working again: the wait is over
         owed = self.reply_check(blocks)
         results, early = [], {}
         if len(calls) > 1 and not self.stop and all(b.get("name") in PARALLEL_TOOLS for b in calls):

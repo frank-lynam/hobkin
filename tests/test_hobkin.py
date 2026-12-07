@@ -2553,9 +2553,16 @@ def sec_drive():
     check("[drive] waiting on someone (goal waiting): no pushing while it waits",
           st_of(d)["goal"]["waiting"]["for"] == "the human to run the staging check"
           and open(d + "/context.jsonl").read().count("drive mode: keep working") == n_drive, st_of(d).get("goal"))
-    say(d, "the check passed")
+    say(d, "nice weather today")                              # a chat, answered in words: still waiting
+    until(lambda: st_of(d)["goal"]["waiting"].get("heard") and st_of(d).get("status") == "idle")
+    time.sleep(1.5)
+    check("[drive] a message only answered in words leaves it waiting: no push",
+          st_of(d)["goal"].get("waiting") and open(d + "/context.jsonl").read().count("drive mode: keep working") == n_drive,
+          st_of(d).get("goal"))
+    say(d, 'call: shell {"command": "echo the check passed"}')   # a message that gets it working ends the wait
     ok = until(lambda: open(d + "/context.jsonl").read().count("drive mode: keep working") > n_drive)
-    check("[drive] a message ends the wait, and the pushing starts again", ok and "waiting" not in st_of(d)["goal"], st_of(d).get("goal"))
+    check("[drive] a message that gets it working ends the wait, and the pushing starts again",
+          ok and "waiting" not in st_of(d)["goal"], st_of(d).get("goal"))
     r = subprocess.run([sys.executable, HOB, "chat", aid], input="/status\n", env={**os.environ, "HOBKIN_HOME": h},
                        capture_output=True, text=True, timeout=30)
     check("[drive] /status says whether it's driving, and why", "drive: on" in r.stdout and "the model's config" in r.stdout, r.stdout[-400:])
