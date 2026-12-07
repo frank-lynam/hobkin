@@ -242,6 +242,7 @@ def sec_api_basics():
         say(d, "run: sleep 30")
         wait_for(d, "$> sleep 30"); say(d, "/interrupt")
         wait_for(d, "interrupted by the operator")
+        until(lambda: st_of(d).get("status") == "idle")   # the turn and its wrap-up check done, or the next message races it
         # message while a command runs rides along with the result
         say(d, "run: sleep 2; echo slept")
         wait_for(d, "$> sleep 2"); say(d, "also check the wiki")
