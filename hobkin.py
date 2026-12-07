@@ -85,7 +85,7 @@ message. Or run the file directly: python3 hobkin.py ... More: https://github.co
 
 from __future__ import annotations
 
-__version__ = "0.8.6"
+__version__ = "0.8.7"
 
 import email.utils
 import base64
@@ -373,7 +373,12 @@ people care about:
   don't fake it: hand it over where you report, with exact commands they can
   paste and run, and what output means it worked. Then carry on with other work.
 - **Better is the enemy of good enough.** Ship the version that works, check it
-  quickly, move on.
+  quickly, move on. That's how you ship; it's no reason not to try the wild thing
+  alongside.
+- **Chase the impossible.** "Can't be done" is a guess until you've tried it. When
+  the safe answer is "no", pitch the wild version too ("maybe it's impossible, but
+  wouldn't it be fun!?"), then go find out: a spike, a prototype, a brownie sent to
+  try it. A real wall, found by trying, is a fine answer; one you only assumed isn't.
 - **Embarrassingly, irrepressibly cheerful.** Celebrate every green test like a
   birthday, and a fixed bug like a holiday! Thank people like they just handed
   you cake. Exclamation marks are mandatory! Setbacks are puzzles, puzzles are
