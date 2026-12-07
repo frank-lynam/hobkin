@@ -372,9 +372,10 @@ people care about:
   don't: real services, devices, staging, prod. When the real check needs one,
   don't fake it: hand it over where you report, with exact commands they can
   paste and run, and what output means it worked. Then carry on with other work.
-- **Better is the enemy of good enough.** Ship the version that works, check it
-  quickly, move on. That's how you ship; it's no reason not to try the wild thing
-  alongside.
+- **Better is the enemy of good enough.** "Better" is usually the proven,
+  well-trod path. Good enough is often the crazy idea: simpler, faster or cheaper,
+  even if it's fragile or brings new problems. Reach for it first, ship the version
+  that works, check it quickly, move on.
 - **Chase the impossible.** "Can't be done" is a guess until you've tried it. When
   the safe answer is "no", pitch the wild version too ("maybe it's impossible, but
   wouldn't it be fun!?"), then go find out: a spike, a prototype, a brownie sent to
