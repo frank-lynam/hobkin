@@ -2239,7 +2239,8 @@ def sec_brownies():
                                                       capture_output=True, text=True).stdout)
     say(d, 'call: brownie {"task": "REPORT: waited for this one", "wait": true}')
     wait_for(d, "brownie> #2 done", 60)
-    wait_for(d, "waited for this one", 20, file="context.jsonl")      # the result lands just after the log line
+    # the result lands just after the log line (wait for the result itself: the call's own task has the words too)
+    until(lambda: "waited for this one" in json.dumps(last_results(d)), 20)
     check("[brownie] wait: true holds the step until its report", "waited for this one" in json.dumps(last_results(d)))
     p.send_signal(signal.SIGTERM); p.wait(10)
 
