@@ -2808,7 +2808,11 @@ def sec_mcp():
     # hobkin mcp: the goal and reminders for another harness's agent, and its pushes (Claude Code, say)
     h = os.path.join(BASE, "harness"); d = os.path.join(h, "kin"); os.makedirs(d)
     json.dump({"status": "idle", "session": "s1"}, open(d + "/state.json", "w"))
-    mp = subprocess.Popen([sys.executable, HOB, "mcp", "kin"], env={**os.environ, "HOBKIN_HOME": h}, text=True,
+    mock(48701, 100000)                       # for its brownie
+    os.makedirs(h + "/_shared", exist_ok=True)
+    json.dump({"model": "m", "models": {"m": {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake",
+               "key_env": "TESTKEY"}}, "field_lore": False}, open(h + "/_shared/config.json", "w"))
+    mp = subprocess.Popen([sys.executable, HOB, "mcp", "kin"], env={**os.environ, "HOBKIN_HOME": h, "TESTKEY": "test-key"}, text=True,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE); procs.append(mp)
     def rpc(i, method, params=None):
         mp.stdin.write(json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params or {}}) + "\n"); mp.stdin.flush()
@@ -2859,6 +2863,9 @@ def sec_mcp():
           "Run once now: exit code 1, printed: not yet" in setr["content"][0]["text"], setr)
     check("[mcp] remind when: a watch must say when to give up (no default deadline)",
           nodeadline["isError"] and "`in` or `at`" in nodeadline["content"][0]["text"], nodeadline)
+    sent = rpc(13, "tools/call", {"name": "brownie", "arguments": {"task": "count the shelves"}})["result"]
+    check("[mcp] a background brownie's report reaches the harness's queue (its record survives the watcher)",
+          not sent["isError"] and until(lambda: "a brownie you sent reports back" in q(), 60), [sent, q()[-400:]])
     mp.kill()
 
 

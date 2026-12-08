@@ -85,7 +85,7 @@ message. Or run the file directly: python3 hobkin.py ... More: https://github.co
 
 from __future__ import annotations
 
-__version__ = "0.9.0"
+__version__ = "0.9.1"
 
 import email.utils
 import base64
@@ -2270,16 +2270,29 @@ class McpServer:
     def __init__(self, name: str, spec: dict, env: dict, wrap=lambda argv: argv, log_path: str | None = None):
         self.name, self.spec, self.env, self.wrap, self.log_path = name, spec, env, wrap, log_path
         self.proc, self.lines, self.session, self.next_id, self.listed = None, None, None, 0, None
+        self.ready = False                                  # (over HTTP: introduced)
         self.lock = threading.Lock()
 
     def sub(self, v):
-        return re.sub(r"\$\{(\w+)\}", lambda m: self.env.get(m.group(1), ""), str(v))
+        """${NAME} from the environment (secrets.env): one that isn't there is an error naming it, not an empty
+        token that fails later with the server's own puzzling message."""
+        def get(m):
+            if m.group(1) not in self.env:
+                raise McpError(f"{self.name}'s config needs ${{{m.group(1)}}}, and there's no {m.group(1)} in "
+                               "secrets.env (or the environment)")
+            return self.env[m.group(1)]
+        return re.sub(r"\$\{(\w+)\}", get, str(v))
+
+    def errors(self) -> str:
+        """The end of what the server wrote to stderr, for an error message."""
+        tail = read(self.log_path)[-600:].strip() if self.log_path else ""
+        return f"; its last errors ({self.log_path}):\n{tail}" if tail else ""
 
     def start(self, timeout: float = 60) -> None:
         if self.spec.get("url"):
-            if self.session is None:
-                self.session = ""
+            if not self.ready:
                 self._init(timeout)
+                self.ready = True
             return
         if self.proc and self.proc.poll() is None:
             return
@@ -2289,7 +2302,7 @@ class McpServer:
         if not argv:
             raise McpError(f"{self.name} has no command or url in config")
         env = {**self.env, **{k: self.sub(v) for k, v in (self.spec.get("env") or {}).items()}}
-        err = open(self.log_path, "ab") if self.log_path else subprocess.DEVNULL
+        err = open(self.log_path, "wb") if self.log_path else subprocess.DEVNULL     # this run's errors only
         self.proc = subprocess.Popen(self.wrap(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
                                      env=env, cwd=self.spec.get("cwd") and os.path.expanduser(self.spec["cwd"]),
                                      start_new_session=True)
@@ -2369,10 +2382,10 @@ class McpServer:
                     try:
                         line = self.lines.get(timeout=max(0.0, end - time.time()))
                     except queue.Empty:
-                        raise McpError(f"{self.name} didn't answer {method} within {timeout:.0f}s")
+                        raise McpError(f"{self.name} didn't answer {method} within {timeout:.0f}s{self.errors()}")
                     if line is None:
                         self.proc = None
-                        raise McpError(f"{self.name} exited" + (f" (its errors: {self.log_path})" if self.log_path else ""))
+                        raise McpError(f"{self.name} exited{self.errors()}")
                     try:
                         m = json.loads(line)
                     except json.JSONDecodeError:
@@ -2410,7 +2423,8 @@ class McpServer:
             except (OSError, subprocess.TimeoutExpired):
                 try:
                     os.killpg(self.proc.pid, signal.SIGTERM)
-                except OSError:
+                    self.proc.wait(5)
+                except (OSError, subprocess.TimeoutExpired):
                     pass
         self.proc = None
 
@@ -6320,6 +6334,7 @@ class Agent:
         m = re.match(r"\[from ([^\]:]{1,64})\] ?", text)
         who, text = (m.group(1), text[m.end():]) if m else (self.who, text)
         self.owe_reply, self.reply_nudged, self.owe_who = True, False, who
+        self.state["turn"] = self.state.get("turn", 0) + 1     # /undo puts back what changed since someone spoke
         g = self.state.get("goal") or {}
         kept = f"\n{GOAL_KEPT.format(goal=g['goal'])}" if g.get("open") else ""
         recalled = self.recall(text)
@@ -7093,7 +7108,6 @@ class Agent:
             waiting["heard"] = True        # a chat it only answers in words leaves it waiting, so no push after
         self.turn_said, self.plan_checked, self.idle_compact_tried = "", False, False
         self.plan_carried = False
-        self.state["turn"] = self.state.get("turn", 0) + 1     # /undo puts back what changed since
         last = self.state.get("last_step")
         if last and time.time() - last >= NEW_DAY_GAP:   # back after a long gap: open items may have closed meanwhile
             text += f"\n\n{NEW_DAY.format(gap=span_text(time.time() - last))}"
@@ -7568,7 +7582,7 @@ SAY_TOOL = {"name": "say", "description": (
     "lost on the way."), "input_schema": {"type": "object", "properties": {"text": {"type": "string"}},
                                           "required": ["text"]}}
 # The state.json keys these tools own; the harness owns the rest (each side rewrites only its own)
-HARNESS_STATE_KEYS = ("goal", "drive", "guided", "notify_times")
+HARNESS_STATE_KEYS = ("goal", "drive", "guided", "notify_times", "brownies", "next_brownie")
 HARNESS_INSTRUCTIONS = """hobkin's own tools, for an agent whose loop is another harness's. hobkin keeps your goal and \
 reminders in your agent folder ({dir}), shows them to whoever's watching, and pushes you on the way it pushes its own \
 agents:
