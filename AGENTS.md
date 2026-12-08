@@ -1,7 +1,7 @@
 # Working on hobkin
 
 - **Finding your way:** `grep -n '^# ----' hobkin.py` lists its sections (settings, tools,
-  nudges, helpers, config, safe mode, web, model api, agent, service, command line), and `grep -n '# --- '`
+  nudges, helpers, config, safe mode, web, mcp client, model api, agent, harness, service, command line), and `grep -n '# --- '`
   their parts (the Agent's, Model's, and the command line's). Read the section you need with an offset rather than the whole file.
   New code goes in the section it belongs to; keep the map at the top in step.
 - **One file, standard library only:** `hobkin.py`. No third-party packages, no

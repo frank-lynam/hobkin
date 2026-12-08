@@ -187,6 +187,7 @@ tmux, or a systemd user service.
 | `secrets.env` | Optional `KEY=value` lines, set as environment variables in its shell (never put in its context). |
 | `config.json` | Optional per-agent settings over the shared ones. |
 | `*.md` | Optional per-agent instructions; replace shared files of the same name. Chores put theirs here as `CHORE-<name>.md`. |
+| `undo/` | What files held before the file tools changed them, for `/undo` (the last 200 changes). |
 | `archive/` | At each compaction, the old conversation (`context-*.jsonl`, messages only) and its `out` log (`out-*.log`). Deleted after 30 days, except the newest. |
 | `jobs/` | Background jobs' output and exit codes; a finished job's folder goes after 30 days. |
 | `skills/` | Its own skills (a hearthboard worker's board skill goes here). |
@@ -235,6 +236,16 @@ work out where scripts live. Dozens of skills cost a line each.
 - `skill_dirs` in config adds more folders at the lowest priority, e.g.
   `["~/.claude/skills"]` to reuse skills you already have.
 - New skills are picked up on the next turn; no restart needed.
+
+**Skills it learns.** When a job took real digging and will come up again (a
+release's steps, how a system here is driven, the fix for a failure that
+recurs), the agent writes what it learned as a skill in
+`_shared/skills/NAME/SKILL.md`, with `learned: true` in its front matter, so
+every hobkin here has it from then on. Learned skills are reference, not work: they
+don't count as a work system. Past 20 of them the prompt lists the newest and
+says how many more there are, and `skill` with a few words instead of a name
+("deploy staging") lists the ones that fit. `"learn_skills": false` in config
+turns it off; `/feature learn off` turns it off for one agent.
 
 ## Talking to it
 
@@ -290,6 +301,7 @@ hearthside, and `/help NAME` gives one in full):
 - `/model` lists your models; `/model N`, `/model NAME` or `/model NAME @SERVICE` switches, at once, even while it's
   waiting out a rate limit (in hearthside, `/model` and Tab is a menu, with each model's service and any rate limit)
 - `/models [@SERVICE]` what a service offers; `/limits` asks for the context window again
+- `/feature [NAME on|off]` (hobkin's helpers: checks, undo, learn, mcp), `/undo [N]`
 - `/compact`, `/status`, `/reminders`, `/veto`, `/drive [on|off]`, `/survey [PATH]`
 - in a chat only: `/copy [N]` and `/help`
 
@@ -457,8 +469,10 @@ about 21,000 tokens (memory 5.1 KB, blooper reel 2 KB)`.
 - **Old output goes first.** Command output is most of what fills a context, and it
   can be read again; the agent's own reasoning and what people said can't. So hobkin
   first sheds old tool results, oldest first and never from the newest few messages,
-  until the conversation is at half its room. Each becomes a line saying where the whole
-  of it is kept (the archive, by message number) and how it began. The conversation
+  until the conversation is at half its room. Reads of a file that's been read again or
+  changed since go first, whatever their age: what they show is stale anyway. Each
+  becomes a line saying where the whole of it is kept (the archive, by message number,
+  and the history, when lorewell's installed: searchable by words from it) and how it began. The conversation
   itself carries on word for word. Only when shedding can't get it under 70% is it
   summarised (below); `/compact` always summarises.
 - **A big command output is counted as it arrives,** not after the next request,
@@ -533,10 +547,40 @@ default; the agent can ask for any longer timeout on a command),
     Windows line endings are handled.
   - Paths are relative to the shell's folder; `$HOBKIN_WORK`, `$HOBKIN_MEMORY`
     and `~` work.
+  - **Checked as they're written.** A Python, JSON or TOML file is parsed and a
+    shell script goes through `bash -n`, right after each write or edit. A file
+    that fails says so at the end of the same result, with the line, so no turn
+    goes on running a checker and nothing is added when it passes. Add your own
+    by extension in config (`"checks": {".rs": "rustfmt --check {file}", ".json":
+    null}`; they run like commands, sandboxed in safe mode); `"checks": false`, or
+    `/feature checks off` for one agent, turns them off.
+  - **Undo.** What a file held before each write or edit is kept in the agent's
+    `undo/` folder (the last 200 changes, never in the repo). `/undo` puts back
+    every file changed since the last message (a file it created is removed);
+    `/undo N` the last N changes. The agent is told what was put back. Only the
+    file tools' changes: what a command did is git's job. `"undo": false` turns
+    it off.
 - **`remind`** sets a reminder to wake itself later (or when a command first
   succeeds), and **`reminders`** lists
   or cancels them (see below).
-- **`skill`** opens a skill by name.
+- **`skill`** opens a skill by name (or lists the ones a few words fit).
+- **`mcp`** (when `mcp_servers` is set) uses tools on MCP servers. The prompt
+  names the servers in one line. A server's tools and their inputs are listed
+  only when the agent asks (`{"server": "github"}`), and then it calls one
+  (`{"server": "github", "tool": "...", "arguments": {...}}`). So ten servers
+  with a hundred tools cost a line, not a hundred schemas. A server is started
+  on first use and kept until the agent stops:
+
+      "mcp_servers": {
+        "github": {"command": ["npx", "-y", "@modelcontextprotocol/server-github"],
+                   "env": {"GITHUB_TOKEN": "${GITHUB_TOKEN}"}, "about": "issues and PRs"},
+        "docs": {"url": "https://example.com/mcp", "headers": {"Authorization": "Bearer ${DOCS_KEY}"}}
+      }
+
+  `command` runs a local server over stdio (sandboxed like commands in safe
+  mode; its errors go to `mcp-NAME.log` in the agent's folder). `url` speaks
+  streamable HTTP. `${NAME}` comes from `secrets.env`. `/feature mcp off` hides
+  the tool from one agent.
 - **`goal`** is for big or long work: the goal and its steps (and, if it likes, how
   it works, why it doesn't, what would). hobkin keeps it (in `state.json`: no file
   lands in anyone's repo), shows the thinking in the chat, carries it through

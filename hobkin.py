@@ -85,7 +85,7 @@ message. Or run the file directly: python3 hobkin.py ... More: https://github.co
 
 from __future__ import annotations
 
-__version__ = "0.8.9"
+__version__ = "0.9.0"
 
 import email.utils
 import base64
@@ -111,6 +111,7 @@ import shlex
 import struct
 import shutil
 import pty
+import queue
 import socket
 import ssl
 import signal
@@ -137,6 +138,7 @@ import urllib.request
 #   config        config.json, warnings, secrets, skills, the shared folder, shared incidents (holds), the lock
 #   safe mode     Landlock: commands write only in the workspace, no TCP, no signals (what the kernel allows)
 #   web           pages as text, client certificates, SSO, search (for fetch_url, web_search)
+#   mcp client    MCP servers' tools for the agent's `mcp` tool: stdio or streamable HTTP, schemas only when asked
 #   model api     HTTP, errors, rate-limit hints, and Model (the Anthropic and OpenAI styles)
 #   agent         the Agent: setup, limits, the host, safe mode, break glass, shared incidents, context file, output, input,
 #                 the front desk, tools, bash and jobs, sessions, brownies, the field lore and housekeeping, auto-stash,
@@ -306,6 +308,22 @@ DEFAULT_CONFIG = {
     # Extra folders of skills (each skill a folder with SKILL.md), lowest priority first.
     # Always searched after these: _shared/skills, then the agent's own skills/.
     "skill_dirs": [],
+    # Checks after every write_file and edit_file, so a broken file shows at once instead of a turn later: Python,
+    # JSON and TOML are parsed by hobkin itself, shell scripts get `bash -n`. Add your own by extension, {file} for
+    # the path, e.g. {".rs": "rustfmt --check {file}"}; null turns one off ({".json": null}); false turns them all
+    # off. Quiet unless a check fails. (An agent can turn them off for itself: /feature checks off.)
+    "checks": {},
+    # Undo for hobkin's own file tools: what a file held before each write_file or edit_file is kept in the agent's
+    # folder (undo/), and /undo puts back everything changed since the last message (/undo N: the last N changes)
+    "undo": True,
+    # Skills learned on the job: after a job that took real digging and will come up again, the agent writes what it
+    # learned as a skill in _shared/skills, so every hobkin here has it (/feature learn off for one agent)
+    "learn_skills": True,
+    # MCP servers the agent can use through its `mcp` tool (their tools are described only when it asks):
+    # {"NAME": {"command": ["npx", "-y", "some-mcp-server"], "env": {"TOKEN": "${SECRET_NAME}"}, "about": "a line"}}
+    # or {"NAME": {"url": "https://host/mcp", "headers": {"Authorization": "Bearer ${SECRET_NAME}"}}} (streamable
+    # HTTP). ${NAME} comes from secrets.env. They run here, sandboxed like commands in safe mode.
+    "mcp_servers": {},
 }
 
 
@@ -322,7 +340,8 @@ CONFIG_TYPES = {"model": (str, type(None)), "models": dict, "operator": (str, ty
                 "inbox": (dict, type(None)), "live": (dict, type(None)), "wake": (dict, type(None)), "notify": (dict, type(None)),
                 "break_glass": (dict, type(None)), "chores": (dict, type(None)), "chore_dirs": list,
                 "host": (str, type(None)), "ssh": (str, type(None)), "brownie": (dict, type(None)),
-                "projects": (list, type(None))}
+                "projects": (list, type(None)), "checks": (dict, bool, type(None)), "undo": bool,
+                "learn_skills": bool, "mcp_servers": (dict, type(None))}
 
 
 MODEL_TYPES = {"api": str, "base_url": str, "model": str, "key_env": (str, type(None)), "key_file": (str, type(None)),
@@ -507,6 +526,12 @@ Each tool says how it works. The ones that make you fast:
   pushing to main, releasing, deploying, deleting cloud things, messaging):
   hobkin stops you once and explains. Everything inside this box needs nothing.
 - Nothing interactive in bash (editors, pagers, prompts): `-y`, `PAGER=cat`.
+- **Your files are checked as you write them** (Python, JSON, TOML, shell):
+  a problem shows at the end of the write or edit's result, so there's no need
+  to run a syntax check yourself. `/undo` (sent to `$HOBKIN_DIR/in`, like the
+  commands below) puts back the files your file tools changed since the last
+  message. `/feature` lists hobkin's helpers; `/feature NAME off` drops one
+  you don't need.
 - **Rails, if you want them:** `echo '/guided on' > $HOBKIN_DIR/in` adds a
   step-by-step routine and hints at the moment they apply; `/guided off` takes
   them away. Your call, and it lasts across restarts.
@@ -637,7 +662,8 @@ TOOLS = [
                      "To see a web page, take a screenshot of it first (e.g. with a headless browser)."),
      "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}},
     {"name": "skill",
-     "description": "Open a skill by name: its instructions, its folder and its files. Open the skill before a task it covers.",
+     "description": ("Open a skill by name: its instructions, its folder and its files. Open the skill before a task it "
+                     "covers. A few words instead of a name lists the skills they fit."),
      "input_schema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
     {"name": "goal",
      "description": ("Set the goal for the task you're on, once you've worked out what would do it: hobkin keeps "
@@ -853,6 +879,14 @@ COMMAND_HELP = {
     "/guided": ("on|off", "the step-by-step routine and its hints, on or off, for this agent",
                 "The agent can send it itself (echo '/guided on' > $HOBKIN_DIR/in): models that chafe on rails take them "
                 "off, ones that struggle without put them on. Its choice beats config, and lasts across restarts."),
+    "/feature": ("[NAME on|off]", "hobkin's optional helpers, on or off, for this agent",
+                 "Alone: each one and whether it's on. checks: files checked after each edit (syntax, and config "
+                 "checks); undo: what files held before each edit kept, for /undo; learn: skills written from hard-won "
+                 "jobs into _shared/skills; mcp: the mcp tool, when servers are set up. The agent can send it itself "
+                 "(echo '/feature checks off' > $HOBKIN_DIR/in). Its choice beats config, and lasts across restarts."),
+    "/undo": ("[N]", "put back the files its file tools changed since the last message (N: the last N changes)",
+              "Only what write_file and edit_file changed (not what commands did), from copies in its folder's undo/ "
+              "(the last 200 changes). A file it created is deleted again. It's told what was put back."),
     "/veto": ("", "block every announced command waiting to run", "See \"Announce first\" in the README."),
     "/approve": ("", "let every announced command waiting to run go now (/go too)",
                  "The opposite of /veto: no waiting out the delay. The agent's told it can run them now."),
@@ -898,6 +932,18 @@ def command_help(arg: str = "") -> str:
             for c, (a, line, _) in COMMAND_HELP.items()]
     return ("commands (/help NAME for more on one):\n" + "\n".join(rows) +
             "\nkeys: Enter sends; Ctrl-C drops what you've typed; Ctrl-D leaves the chat (the agent keeps going)")
+
+
+# hobkin's optional helpers (/feature NAME on|off): what each does, and whether it's on when neither the agent nor
+# config says (a function of the config)
+FEATURES = {
+    "checks": ("files checked after each write or edit (Python, JSON, TOML, shell, and config checks)",
+               lambda cfg: cfg.get("checks", {}) is not False),
+    "undo": ("what a file held before each write or edit kept, for /undo", lambda cfg: bool(cfg.get("undo", True))),
+    "learn": ("skills written from hard-won jobs, into _shared/skills", lambda cfg: bool(cfg.get("learn_skills", True))),
+    "mcp": ("the mcp tool, for the MCP servers in config", lambda cfg: bool(cfg.get("mcp_servers"))),
+}
+UNDO_KEEP, UNDO_MAX = 200, 4 * 1024 * 1024     # changes kept for /undo; a bigger file's old content isn't kept
 
 
 # Files shown on every turn get a size limit, so months of notes don't ride along forever
@@ -1235,6 +1281,25 @@ OWN_FILES_SAFE = ("- **In safe mode your instructions and config are read-only t
                   "person the exact edit (the file, and the text to paste).")
 OWN_FILES_FREE = ("- **Asked to change your instructions,** edit (or create) the file in your folder. Files in {shared} "
                   "change every hobkin here: ask first. Every change shows in the chat.")
+# Skills learned on the job ("learn_skills", /feature learn): procedures hobkins would otherwise work out again,
+# written into _shared/skills for every hobkin here. Past LEARNED_SHOWN of them, the prompt lists the newest and the
+# skill tool searches the rest, so a big pile costs a line, not a page
+LEARN = ("# Skills you learn\n\nWhen a job taught you how to do something you or another hobkin would otherwise have to "
+         "work out again (it took real digging, and it'll come up again: a release's steps, how a system here is driven, "
+         "the fix for a failure that recurs), write it down as a skill once you've reported: "
+         "`{shared}/skills/NAME/SKILL.md` (every hobkin here gets it), starting\n\n---\nname: NAME\ndescription: when "
+         "to use it, in a line\nlearned: true\n---\n\nthen the steps, the exact commands and the gotchas (scripts can "
+         "sit beside it). Not for one-offs, or what a README or the code already says{lore}. A skill like it already "
+         "there: improve that one instead of adding a near-copy. Don't want this? `echo '/feature learn off' > "
+         "$HOBKIN_DIR/in`.")
+LEARNED_SHOWN = 20
+
+
+def is_learned(skill_md: str) -> bool:
+    """A skill a hobkin wrote from a job (learned: true in its front matter): reference, not somewhere work comes from."""
+    return bool(re.search(r"(?m)^learned:\s*['\"]?true", read(skill_md)[:1500]))
+
+
 RECALL = ("[hobkin: from the field lore (what hobkins here have learned; check it before you rely on it, and correct it "
           "with field_lore if it's wrong):\n{items}]")
 LIBRARIAN = ("You're the librarian of the field lore (the field_lore tool): what the hobkins on this machine know about "
@@ -1459,6 +1524,36 @@ def clip(text: str, head: int, tail: int) -> str:
     if not tail:
         return text[:max(head - 1, 0)] + "…"
     return f"{text[:head]}\n...[{len(text) - head - tail} characters cut]...\n{text[-tail:]}"
+
+
+def builtin_check(path: str, text: str, shell=None) -> str:
+    """What's wrong with a file's text, as its kind would be read (Python, JSON, TOML, and through `shell`, a shell
+    script's `bash -n`), or "" when nothing is (or it's a kind hobkin doesn't check)."""
+    ext = os.path.splitext(path)[1].lower()
+    first = text.split("\n", 1)[0]
+    try:
+        if ext in (".py", ".pyw") or (not ext and re.match(r"#!.*\bpython", first)):
+            import warnings
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                compile(text, path, "exec", dont_inherit=True)
+        elif ext in (".json", ".ipynb"):
+            json.loads(text)
+        elif ext == ".toml":
+            try:
+                import tomllib
+            except ImportError:                         # (before Python 3.11)
+                return ""
+            tomllib.loads(text)
+        elif shell and (ext in (".sh", ".bash") or (not ext and re.match(r"#!.*\b(ba)?sh\b", first))):
+            return shell(text)
+    except SyntaxError as e:
+        line = (text.splitlines()[e.lineno - 1:e.lineno] or [""])[0] if e.lineno else ""
+        return (f"Python (as {sys.version_info[0]}.{sys.version_info[1]} reads it) says line {e.lineno}: {e.msg}"
+                + (f"\n{e.lineno:>5}| {line[:300]}" if line else ""))
+    except ValueError as e:                             # JSONDecodeError and TOMLDecodeError are ValueErrors
+        return f"not valid {ext.lstrip('.').upper()}: {e}"
+    return ""
 
 
 def now():
@@ -1808,7 +1903,8 @@ def find_skills(agent_dir: str, extra_dirs=()) -> dict[str, tuple[str, str]]:
 def work_skills(skills: dict) -> dict:
     """The skills that are work (a tracker, a queue, a job), not reference: lorewell's (a lore to look things up in,
     the history) carry its lore.py beside SKILL.md, and are something to consult, not somewhere work comes from."""
-    return {n: v for n, v in skills.items() if not os.path.exists(os.path.join(os.path.dirname(v[1]), "lore.py"))}
+    return {n: v for n, v in skills.items() if not os.path.exists(os.path.join(os.path.dirname(v[1]), "lore.py"))
+            and not is_learned(v[1])}
 
 
 def ensure_shared():
@@ -2146,6 +2242,201 @@ def search_results(page, base):
         clean = lambda t: re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", t))).strip()
         out.append((clean(m.group(1)), url, clean(snip.group(1)) if snip else ""))
     return out
+
+
+# ---- mcp client: MCP servers' tools, for the agent's `mcp` tool (stdio or streamable HTTP; schemas only on demand)
+
+MCP_PROTOCOL = "2025-06-18"
+MCP_TOOL = {
+    "name": "mcp",
+    "description": ("Use a tool on an MCP server set up for you: {servers}. `server` alone lists its tools (what each "
+                    "does, and its input); `server`, `tool` and `arguments` call one."),
+    "input_schema": {"type": "object", "properties": {
+        "server": {"type": "string"},
+        "tool": {"type": "string", "description": "The tool to call (leave out to list them)."},
+        "arguments": {"type": "object", "description": "The tool's input, as its listing shows."},
+        "timeout": {"type": "integer", "description": "Seconds to wait for it (default 120)."}},
+        "required": ["server"]}}
+
+
+class McpError(Exception):
+    pass
+
+
+class McpServer:
+    """One MCP server, started (or, over HTTP, introduced) on first use and kept: JSON-RPC over a process's stdin
+    and stdout, one message a line, or POSTs to a streamable HTTP endpoint (answered in JSON or as an event stream)."""
+
+    def __init__(self, name: str, spec: dict, env: dict, wrap=lambda argv: argv, log_path: str | None = None):
+        self.name, self.spec, self.env, self.wrap, self.log_path = name, spec, env, wrap, log_path
+        self.proc, self.lines, self.session, self.next_id, self.listed = None, None, None, 0, None
+        self.lock = threading.Lock()
+
+    def sub(self, v):
+        return re.sub(r"\$\{(\w+)\}", lambda m: self.env.get(m.group(1), ""), str(v))
+
+    def start(self, timeout: float = 60) -> None:
+        if self.spec.get("url"):
+            if self.session is None:
+                self.session = ""
+                self._init(timeout)
+            return
+        if self.proc and self.proc.poll() is None:
+            return
+        cmd = self.spec.get("command")
+        argv = [self.sub(a) for a in (shlex.split(cmd) if isinstance(cmd, str) else list(cmd or []))]
+        argv += [self.sub(a) for a in self.spec.get("args") or []]
+        if not argv:
+            raise McpError(f"{self.name} has no command or url in config")
+        env = {**self.env, **{k: self.sub(v) for k, v in (self.spec.get("env") or {}).items()}}
+        err = open(self.log_path, "ab") if self.log_path else subprocess.DEVNULL
+        self.proc = subprocess.Popen(self.wrap(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
+                                     env=env, cwd=self.spec.get("cwd") and os.path.expanduser(self.spec["cwd"]),
+                                     start_new_session=True)
+        self.lines = queue.Queue()
+
+        def reader(out, q):
+            for line in out:
+                q.put(line)
+            q.put(None)
+        threading.Thread(target=reader, args=(self.proc.stdout, self.lines), daemon=True).start()
+        self._init(timeout)
+
+    def _init(self, timeout):
+        r = self.rpc("initialize", {"protocolVersion": MCP_PROTOCOL, "capabilities": {},
+                                    "clientInfo": {"name": "hobkin", "version": __version__}}, timeout, started=True)
+        self.notify("notifications/initialized")
+        self.info = r
+
+    def notify(self, method: str, params: dict | None = None) -> None:
+        msg = {"jsonrpc": "2.0", "method": method, **({"params": params} if params else {})}
+        if self.spec.get("url"):
+            try:
+                self._post(msg, 15)
+            except (McpError, OSError):
+                pass
+        else:
+            self.proc.stdin.write((json.dumps(msg) + "\n").encode())
+            self.proc.stdin.flush()
+
+    def _post(self, msg: dict, timeout: float) -> dict | None:
+        headers = {"content-type": "application/json", "accept": "application/json, text/event-stream",
+                   "user-agent": USER_AGENT, "mcp-protocol-version": MCP_PROTOCOL,
+                   **{k: self.sub(v) for k, v in (self.spec.get("headers") or {}).items()}}
+        if self.session:
+            headers["mcp-session-id"] = self.session
+        req = urllib.request.Request(self.spec["url"], data=json.dumps(msg).encode(), headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                self.session = r.headers.get("mcp-session-id") or self.session
+                if "id" not in msg:
+                    return None
+                if "text/event-stream" in (r.headers.get("content-type") or ""):
+                    data = []
+                    for raw in r:
+                        line = raw.decode(errors="replace").rstrip("\r\n")
+                        if line.startswith("data:"):
+                            data.append(line[5:].lstrip())
+                        elif not line and data:
+                            got = json.loads("\n".join(data))
+                            data = []
+                            if got.get("id") == msg["id"]:
+                                return got
+                    raise McpError(f"{self.name}: the event stream ended without an answer")
+                return json.loads(r.read() or b"null")
+        except urllib.error.HTTPError as e:
+            raise McpError(f"{self.name}: HTTP {e.code} {clip(e.read().decode(errors='replace'), 300, 0)}")
+        except (urllib.error.URLError, json.JSONDecodeError, socket.timeout) as e:
+            raise McpError(f"{self.name}: {e}")
+
+    def rpc(self, method: str, params: dict | None = None, timeout: float = 120, started: bool = False) -> dict:
+        """The result of one request (McpError on an error answer, a dead server or a timeout)."""
+        if not started:
+            self.start()
+        with self.lock:
+            self.next_id += 1
+            msg = {"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params or {}}
+            if self.spec.get("url"):
+                got = self._post(msg, timeout)
+            else:
+                try:
+                    self.proc.stdin.write((json.dumps(msg) + "\n").encode())
+                    self.proc.stdin.flush()
+                except OSError as e:
+                    raise McpError(f"{self.name} isn't running ({e})")
+                end, got = time.time() + timeout, None
+                while got is None:
+                    try:
+                        line = self.lines.get(timeout=max(0.0, end - time.time()))
+                    except queue.Empty:
+                        raise McpError(f"{self.name} didn't answer {method} within {timeout:.0f}s")
+                    if line is None:
+                        self.proc = None
+                        raise McpError(f"{self.name} exited" + (f" (its errors: {self.log_path})" if self.log_path else ""))
+                    try:
+                        m = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue                                # (a server that prints other things on stdout)
+                    if isinstance(m, dict) and m.get("id") == self.next_id and ("result" in m or "error" in m):
+                        got = m
+                    elif isinstance(m, dict) and "method" in m and "id" in m:   # it asks us something: we can't help
+                        self.proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": m["id"], "error": {
+                            "code": -32601, "message": "hobkin doesn't offer that"}}) + "\n").encode())
+                        self.proc.stdin.flush()
+        if not isinstance(got, dict):
+            raise McpError(f"{self.name}: no answer to {method}")
+        if "error" in got:
+            e = got["error"] or {}
+            raise McpError(f"{self.name}: {e.get('message', e)}")
+        return got.get("result") or {}
+
+    def tools(self) -> list[dict]:
+        if self.listed is None:
+            out, cursor = [], None
+            while True:
+                r = self.rpc("tools/list", {"cursor": cursor} if cursor else {})
+                out += r.get("tools") or []
+                cursor = r.get("nextCursor")
+                if not cursor:
+                    break
+            self.listed = out
+        return self.listed
+
+    def close(self) -> None:
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.stdin.close()
+                self.proc.wait(2)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    os.killpg(self.proc.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+        self.proc = None
+
+
+def mcp_content(result: dict) -> tuple[str | list, bool]:
+    """A tools/call result as a tool result: its text (and images, as image blocks), and whether it's an error."""
+    blocks, images = [], []
+    for c in result.get("content") or []:
+        kind = c.get("type")
+        if kind == "text":
+            blocks.append(c.get("text", ""))
+        elif kind == "image" and c.get("data"):
+            images.append({"type": "image", "source": {"type": "base64", "media_type": c.get("mimeType", "image/png"),
+                                                        "data": c["data"]}})
+        elif kind == "resource":
+            r = c.get("resource") or {}
+            blocks.append(r.get("text") or f"[resource {r.get('uri', '')}]")
+        elif kind == "resource_link":
+            blocks.append(f"[resource {c.get('uri', '')}: {c.get('name', '')}]")
+        else:
+            blocks.append(f"[{kind} content]")
+    if not blocks and result.get("structuredContent") is not None:
+        blocks.append(json.dumps(result["structuredContent"], ensure_ascii=False))
+    text = "\n".join(blocks) or "(no output)"
+    err = bool(result.get("isError"))
+    return ([{"type": "text", "text": text}] + images if images else text), err
 
 
 # ---- model api: HTTP, errors, rate-limit hints, and Model (the Anthropic and OpenAI styles)
@@ -2865,6 +3156,7 @@ class Agent:
         self.lore = open_field_lore() if self.cfg.get("field_lore", True) else None
         self.lore_looked = time.time()
         self.history = None
+        self.mcp = {}                      # MCP servers the mcp tool has started: {name: McpServer}
         if not self.brownie_of:                            # the history (lorewell's): set up and caught up, meanwhile
             threading.Thread(target=self.start_history, daemon=True).start()
         self.repair_context()
@@ -3179,6 +3471,24 @@ class Agent:
         self.snap = None                               # the instructions change (the routine comes or goes)
         self.save_state()
         self.log("hobkin", f"guided mode {'on: the routine and its hints' if on else 'off: working its own way'}")
+
+    def feature(self, name: str) -> bool:
+        """One of hobkin's optional helpers (FEATURES): the agent's own choice (/feature NAME on|off), else config's."""
+        chosen = ((self.state.get("features") or {}) if hasattr(self, "state") else {}).get(name)
+        return bool(chosen) if chosen is not None else FEATURES[name][1](getattr(self, "cfg", {}) or {})
+
+    def feature_command(self, args: str) -> str:
+        """/feature: each helper and whether it's on; /feature NAME on|off: the agent's choice, kept across restarts."""
+        words = args.lower().split()
+        if not words:
+            return "features (/feature NAME on|off):\n" + "\n".join(
+                f"  {n:<7} {'on ' if self.feature(n) else 'off'}  {what}" for n, (what, _) in FEATURES.items())
+        if len(words) != 2 or words[0] not in FEATURES or words[1] not in ("on", "off"):
+            return f"/feature NAME on|off, NAME one of: {', '.join(FEATURES)}"
+        self.state.setdefault("features", {})[words[0]] = words[1] == "on"
+        self.snap = None                               # the instructions may change (learn, mcp)
+        self.save_state()
+        return f"{words[0]} {words[1]} for {self.id}"
 
     def struggled(self) -> str | None:
         """A sign that free mode isn't working out (stopped with something announced but not done, pushed on with
@@ -3640,11 +3950,18 @@ class Agent:
         skills = find_skills(self.dir, self.cfg.get("skill_dirs") or [])
         if not work_skills(skills) and not getattr(self, "glass", None):
             parts.append(NO_WORK_SYSTEM)
+        learned = sorted((n for n, (d, p) in skills.items() if is_learned(p)),
+                         key=lambda n: os.path.getmtime(skills[n][1]), reverse=True)
+        hidden = set(learned[LEARNED_SHOWN:])
         if skills:
             parts.append("# Skills\n\nA skill is a set of instructions (and sometimes scripts) for one kind of task. "
                          "Before you start a task that a skill below covers, open it with the `skill` tool and follow "
                          "it step by step.\n\n"
-                         + "\n".join(f"- **{n}**: {d}" for n, (d, p) in sorted(skills.items())))
+                         + "\n".join(f"- **{n}**: {d}" for n, (d, p) in sorted(skills.items()) if n not in hidden)
+                         + (f"\n- ...and {len(hidden)} more learned skills: the `skill` tool with a few words (\"deploy "
+                            "staging\") finds them." if hidden else ""))
+        if hasattr(self, "state") and self.feature("learn") and not safe and not getattr(self, "brownie_of", None):
+            parts.append(LEARN.format(shared=SHARED, lore="; facts (not steps) go in the field lore" if getattr(self, "lore", None) else ""))
         # What changes as it works (memory, reel, goal, reminders) is shown as it was when this conversation began,
         # and stays put until the next summary or restart: the agent's own edits to them are in the conversation,
         # and a system prompt that changes on every memory edit or ticked step throws away the prompt cache for
@@ -3807,6 +4124,12 @@ class Agent:
             elif cmd == "/guided" and line.strip().lower() in ("/guided on", "/guided off"):
                 self.log("hobkin", f"command {line.strip().lower()}")
                 self.set_guided(line.strip().lower().endswith("on"))
+            elif cmd == "/feature":                    # /feature [NAME on|off]
+                self.log("hobkin", f"command {line.strip()}")
+                self.log("hobkin", self.feature_command(line.strip().split(" ", 1)[1] if " " in line.strip() else ""))
+            elif cmd == "/undo":                       # /undo [N]
+                self.log("hobkin", f"command {line.strip()}")
+                self.undo_command(line.strip().split(" ", 1)[1] if " " in line.strip() else "")
             elif cmd == "/drive" and line.strip().lower() in ("/drive on", "/drive off"):
                 self.log("hobkin", f"command {line.strip().lower()}")
                 self.set_drive(line.strip().lower().endswith("on"))
@@ -3911,6 +4234,10 @@ class Agent:
             self.log("hobkin", "\n".join(lines))
         elif cmd == "/drive":
             self.set_drive(None)
+        elif cmd == "/feature":
+            self.log("hobkin", self.feature_command(""))
+        elif cmd == "/undo":
+            self.undo_command("")
 
     # --- the front desk and wake-ups: answering mid-command, the board's inbox, the waker
     def front_desk_reply(self, who: str, text: str, where: str = "") -> str | None:
@@ -4280,6 +4607,7 @@ class Agent:
             **({"hold": lambda: self.tool_hold(inp)} if self.glass and self.glass.get("incident") else {}),
             **({"notify": lambda: self.tool_notify(s("message"))} if self.cfg.get("alert_command") else {}),
             **({"field_lore": lambda: self.tool_field_lore(inp)} if self.lore else {}),
+            **({"mcp": lambda: self.tool_mcp(inp)} if self.mcp_on() else {}),
         }
         if name not in tools:
             runs = self.own_tools()[1]
@@ -4333,13 +4661,62 @@ class Agent:
         notify = [NOTIFY_TOOL] if self.cfg.get("alert_command") else []
         lore = [FIELD_LORE_TOOL] if getattr(self, "lore", None) else []
         panes = [PANE_TOOL] if self.panes_ok() else []
-        return TOOLS + team + notify + lore + panes + self.own_tools()[0]
+        mcp = []
+        if self.mcp_on():
+            servers = "; ".join(f"{n}" + (f" ({c['about']})" if isinstance(c, dict) and c.get("about") else "")
+                                for n, c in self.cfg["mcp_servers"].items())
+            mcp = [{**MCP_TOOL, "description": MCP_TOOL["description"].format(servers=servers)}]
+        return TOOLS + team + notify + lore + panes + mcp + self.own_tools()[0]
+
+    def mcp_on(self) -> bool:
+        return bool(self.cfg.get("mcp_servers")) and self.feature("mcp")
+
+    def tool_mcp(self, inp: dict) -> ToolResult:
+        """The mcp tool: a server's tools, listed (their schemas only now, when asked), or one of them called."""
+        name = str(inp.get("server") or "")
+        specs = self.cfg.get("mcp_servers") or {}
+        if name not in specs or not isinstance(specs[name], dict):
+            return f"No MCP server {name!r}. Servers: {', '.join(specs)}.", True
+        srv = self.mcp.get(name)
+        if srv is None or srv.spec != specs[name]:
+            if srv:
+                srv.close()
+            env = self.safe_env(self.tool_env())
+            srv = self.mcp[name] = McpServer(name, specs[name], env, self.sandboxed, self.p(f"mcp-{name}.log"))
+        try:
+            if not inp.get("tool"):
+                lines = []
+                for t in srv.tools():
+                    schema = t.get("inputSchema") or {}
+                    req = set(schema.get("required") or [])
+                    args = ", ".join(f"{k}{'' if k in req else '?'}: {v.get('type', 'any') if isinstance(v, dict) else 'any'}"
+                                     + (f" ({clip(v['description'], 120, 0)})" if isinstance(v, dict) and v.get("description") else "")
+                                     for k, v in (schema.get("properties") or {}).items())
+                    lines.append(f"- **{t.get('name')}**({args}): {clip(' '.join((t.get('description') or '').split()), 400, 0)}")
+                return clip(f"{name}'s tools (? marks an optional input):\n" + "\n".join(lines),
+                            int(self.cfg.get("output_limit") or 30000), 0), False
+            r = srv.rpc("tools/call", {"name": str(inp["tool"]), "arguments": inp.get("arguments") or {}},
+                        float(inp.get("timeout") or 120))
+            content, err = mcp_content(r)
+            limit = int(self.cfg.get("output_limit") or 30000)
+            if isinstance(content, str):
+                content = clip(content, limit * 2 // 3, limit // 3)
+            return content, err
+        except McpError as e:
+            return str(e), True
+        except OSError as e:
+            return f"{name} couldn't start: {e}", True
+
+    def close_mcp(self) -> None:
+        for srv in list(getattr(self, "mcp", {}).values()):
+            srv.close()
+        self.mcp = {}
 
     def own_tools(self) -> tuple[list[dict], dict[str, str], list[str]]:
         """The tools the agent made itself (OWN_TOOLS): their definitions, {name: run path}, and what's wrong with
         any that can't be offered, read fresh each time so a new one is there from the next reply."""
         defs, runs, problems = [], {}, []
-        builtin = {t["name"] for t in TOOLS + [HOLD_TOOL, NOTIFY_TOOL, FIELD_LORE_TOOL, PANE_TOOL]}   # offered sometimes
+        builtin = {t["name"] for t in TOOLS + [HOLD_TOOL, NOTIFY_TOOL, FIELD_LORE_TOOL, PANE_TOOL, MCP_TOOL]}   # offered sometimes
         try:
             found = self.tool_listing()
         except (OSError, subprocess.TimeoutExpired) as e:
@@ -5369,6 +5746,7 @@ class Agent:
                 self.seen[full] = None
                 return (f"{full} has changed since you last read it (someone or something else is working on it): "
                         "read_file it again before replacing it, or use edit_file."), True
+        self.checkpoint(full, existed)
         self.fs_write(full, content.encode())
         self.seen[full] = hashlib.sha256(content.encode()).hexdigest()
         n = content.count("\n") + (0 if content.endswith("\n") or not content else 1)
@@ -5379,7 +5757,7 @@ class Agent:
         if "\n" not in content and "\\n" in content and len(content) > 80:
             note = ("\nNote: the file has no line breaks but contains the characters \\n. "
                     "If you meant new lines, write real line breaks in content.")
-        return f"{'Replaced' if existed else 'Created'} {full} ({n} lines){note}", False
+        return f"{'Replaced' if existed else 'Created'} {full} ({n} lines){note}{self.check_file(full, content)}", False
 
     def edit_file(self, path: str, old: str, new: str, replace_all: bool = False) -> ToolResult:
         full = self.resolve(path)
@@ -5407,7 +5785,9 @@ class Agent:
             return (f"old_text appears {count} times (lines {', '.join(map(str, lines[:20]))}). Include more of the "
                     "surrounding lines so it matches once, or set replace_all."), True
         first = text.index(old)
+        before = text
         text = text.replace(old, new) if replace_all else text.replace(old, new, 1)
+        self.checkpoint(full, True, before.encode())
         self.fs_write(full, text.encode())
         self.seen[full] = hashlib.sha256(text.encode()).hexdigest()
         # Show the result around the (first) change, so it can be checked
@@ -5415,7 +5795,101 @@ class Agent:
         at = text.count("\n", 0, first)
         lo, hi = max(0, at - 3), min(len(lines), at + new.count("\n") + 4)
         shown = "\n".join(f"{n:>5}| {l}" for n, l in enumerate(lines[lo:hi], lo + 1))
-        return f"Edited {full}{' (' + str(count) + ' places)' if replace_all and count > 1 else ''}{note}. Now:\n{shown}", False
+        return (f"Edited {full}{' (' + str(count) + ' places)' if replace_all and count > 1 else ''}{note}. Now:\n{shown}"
+                f"{self.check_file(full, text)}"), False
+
+    # --- after an edit: the checks (quiet unless something's wrong), and undo
+    def check_file(self, full: str, text: str) -> str:
+        """A note for the end of a write or edit's result when the file now fails its check ("" when it passes, or
+        has none): Python, JSON and TOML parsed here, shell scripts through `bash -n`, config checks by extension.
+        So a broken file shows in the same reply, not after a turn spent running a checker."""
+        if not self.feature("checks") or os.path.dirname(full) == self.dir.rstrip("/"):
+            return ""
+        ext = os.path.splitext(full)[1].lower()
+        own = self.cfg.get("checks") or {}
+        if ext in own:
+            if not own[ext]:
+                return ""
+            code, out = self.run_check(str(own[ext]).replace("{file}", shlex.quote(full)), 60)
+            problem = clip(out, 1500, 500) or f"exit code {code}" if code else ""
+        else:
+            problem = builtin_check(full, text, self.shell_check)
+        return f"\n[hobkin: the file's saved, but its check fails: {problem}]" if problem else ""
+
+    def shell_check(self, text: str) -> str:
+        """`bash -n` over a script's text (sandboxed like a command): the syntax error, or ""."""
+        try:
+            r = subprocess.run(self.sandboxed(["bash", "-n"]), input=text, capture_output=True, text=True, timeout=10,
+                               env=self.safe_env(dict(os.environ)), cwd=self.work if os.path.isdir(self.work) else self.dir)
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        return clip(r.stderr.strip(), 1000, 0) if r.returncode else ""
+
+    def checkpoint(self, full: str, existed: bool, data: bytes | None = None) -> None:
+        """Keep what a file holds before hobkin's file tools change it (for /undo): in undo/, outside any repo."""
+        if not self.feature("undo") or os.path.dirname(full) == self.dir.rstrip("/"):
+            return
+        d = self.p("undo")
+        os.makedirs(d, exist_ok=True)
+        entry = {"path": full, "turn": self.state.get("turn", 0), "at": time.time(), "blob": None}
+        if existed:
+            data = self.fs_read(full) if data is None else data
+            if len(data) > UNDO_MAX:
+                entry["blob"] = "too big"
+            else:
+                entry["blob"] = f"{time.time_ns()}-{hashlib.sha256(full.encode()).hexdigest()[:8]}"
+                with open(os.path.join(d, entry["blob"]), "wb") as f:
+                    f.write(data)
+        index = [json.loads(x) for x in read(os.path.join(d, "index.jsonl")).splitlines() if x.strip()] + [entry]
+        for old in index[:-UNDO_KEEP]:
+            if old.get("blob") not in (None, "too big"):
+                try:
+                    os.remove(os.path.join(d, old["blob"]))
+                except OSError:
+                    pass
+        write_atomic(os.path.join(d, "index.jsonl"), "".join(json.dumps(e) + "\n" for e in index[-UNDO_KEEP:]))
+
+    def undo_command(self, args: str) -> None:
+        """/undo [N]: put back the files changed since the last message (or in the last N changes), newest first,
+        so a file changed twice goes back to how it was before both. The agent is told what was put back."""
+        d = self.p("undo")
+        index = [json.loads(x) for x in read(os.path.join(d, "index.jsonl")).splitlines() if x.strip()]
+        if args.strip() and not args.strip().isdigit():
+            self.log("hobkin", "/undo, or /undo N (the last N changes)")
+            return
+        if args.strip():
+            take = index[-int(args):] if int(args) else []
+        else:
+            turn = self.state.get("turn", 0)
+            take = [e for e in index if e.get("turn") == turn] or \
+                [e for e in index if index and e.get("turn") == index[-1].get("turn")]
+        done, skipped = [], []
+        for e in reversed(take):
+            full = e["path"]
+            try:
+                if not self.writable(full) or e["blob"] == "too big":
+                    skipped.append(f"{full} ({'too big to have kept' if e['blob'] == 'too big' else 'not writable'})")
+                    continue
+                if e["blob"] is None:                       # it made the file: gone again
+                    if self.is_local(full):
+                        if os.path.isfile(full):
+                            os.remove(full)
+                    else:
+                        self.on_host(f"rm -f -- {shlex.quote(full)}", timeout=30)
+                else:
+                    self.fs_write(full, open(os.path.join(d, e["blob"]), "rb").read())
+                self.seen[full] = None                      # read it again before writing it whole
+                done.append(full)
+            except OSError as err:
+                skipped.append(f"{full} ({err})")
+        rest = [e for e in index if e not in take]
+        write_atomic(os.path.join(d, "index.jsonl"), "".join(json.dumps(e) + "\n" for e in rest))
+        names = sorted(set(done))
+        msg = (f"put back {len(take) - len(skipped)} change(s) to {len(names)} file(s): {', '.join(names)}" if names
+               else "nothing to undo") + (f"; not put back: {'; '.join(skipped)}" if skipped else "")
+        self.log("hobkin", f"/undo: {msg}")
+        if names:
+            self.pending.append(f"[from hobkin: /undo {msg}. Read them again before you change them.]")
 
     @staticmethod
     def closest(text, old):
@@ -5442,7 +5916,14 @@ class Agent:
         skills = find_skills(self.dir, self.cfg.get("skill_dirs") or [])
         key = name.strip().lower()
         match = next((n for n in skills if n.lower() == key), None)
-        if not match:
+        if not match:                       # words: the skills they fit best (names, descriptions, then the text)
+            words = [w for w in re.findall(r"\w+", key) if len(w) > 2]
+            score = lambda n: sum(3 * (w in n.lower()) + 2 * (w in skills[n][0].lower()) +
+                                  (w in read(skills[n][1])[:4000].lower()) for w in words)
+            found = sorted((n for n in skills if score(n)), key=score, reverse=True)[:8]
+            if found:
+                return ("No skill by that name; these fit (open one by its name):\n" +
+                        "\n".join(f"- **{n}**: {skills[n][0]}" for n in found)), False
             return f"No skill named {name!r}. Skills: {', '.join(sorted(skills)) or 'none'}.", True
         desc, path = skills[match]
         folder = os.path.dirname(path)
@@ -6454,26 +6935,40 @@ class Agent:
         used = (self.state.get("last_input_tokens") or 0) - fixed
         if room <= 0:
             return False
+        # A file's read that a later read, write or edit of it has made stale goes first, whatever its age
+        calls, later = {}, {}
+        for i, m in enumerate(self.messages):
+            for b in m["content"] if m["role"] == "assistant" else []:
+                if b.get("type") == "tool_use" and b.get("name") in ("read_file", "write_file", "edit_file"):
+                    path = str((b.get("input") or {}).get("path", ""))
+                    calls[b.get("id")] = (b["name"], path)
+                    later[path] = i
+        stale = lambda i, b: calls.get(b.get("tool_use_id"), ("", ""))[0] == "read_file" and \
+            later.get(calls[b["tool_use_id"]][1], -1) > i
+        where = ("search the history for words from it (the history skill), grep it, or run the command again"
+                 if getattr(self, "history", None) is not None else "grep it, or run the command again")
         archived, freed, n = None, 0, 0
-        for i, m in enumerate(self.messages[:-SHED_KEEP]):
-            if used - freed <= SHED_TO * room:
-                break
-            if m["role"] != "user":
-                continue
-            for b in m["content"]:
-                if b.get("type") != "tool_result" or (used - freed) <= SHED_TO * room:
+        for pick in (stale, lambda i, b: True):
+            for i, m in enumerate(self.messages[:-SHED_KEEP]):
+                if used - freed <= SHED_TO * room:
+                    break
+                if m["role"] != "user":
                     continue
-                size = len(json.dumps(b.get("content"), ensure_ascii=False))
-                if size < SHED_MIN or result_text(b["content"]).startswith("[output shed"):
-                    continue
-                if archived is None:                 # the whole conversation, as it was, before anything's cut
-                    archived = self.archive_path()
-                    write_atomic(archived, "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in self.messages))
-                head = clip(result_text(b["content"]), 300, 0)
-                b["content"] = (f"[output shed to make room ({size // 4} tokens): the whole of it is in {archived}, "
-                                f"message {i + 1} (grep it, or run the command again). It began:]\n{head}")
-                freed += size // 4 - len(b["content"]) // 4
-                n += 1
+                for b in m["content"]:
+                    if b.get("type") != "tool_result" or (used - freed) <= SHED_TO * room or not pick(i, b):
+                        continue
+                    size = len(json.dumps(b.get("content"), ensure_ascii=False))
+                    if size < (SHED_MIN if pick is not stale else 200) or result_text(b["content"]).startswith("[output shed"):
+                        continue
+                    if archived is None:                 # the whole conversation, as it was, before anything's cut
+                        archived = self.archive_path()
+                        write_atomic(archived, "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in self.messages))
+                    head = clip(result_text(b["content"]), 300, 0)
+                    b["content"] = (f"[output shed to make room ({size // 4} tokens"
+                                    f"{'; the file has changed or been read again since' if pick is stale else ''}): the "
+                                    f"whole of it is in {archived}, message {i + 1} ({where}). It began:]\n{head}")
+                    freed += size // 4 - len(b["content"]) // 4
+                    n += 1
         if not n:
             return False
         self.state["last_input_tokens"] = max(0, (self.state.get("last_input_tokens") or 0) - freed)
@@ -6598,6 +7093,7 @@ class Agent:
             waiting["heard"] = True        # a chat it only answers in words leaves it waiting, so no push after
         self.turn_said, self.plan_checked, self.idle_compact_tried = "", False, False
         self.plan_carried = False
+        self.state["turn"] = self.state.get("turn", 0) + 1     # /undo puts back what changed since
         last = self.state.get("last_step")
         if last and time.time() - last >= NEW_DAY_GAP:   # back after a long gap: open items may have closed meanwhile
             text += f"\n\n{NEW_DAY.format(gap=span_text(time.time() - last))}"
@@ -7042,6 +7538,7 @@ class Agent:
             pass
         finally:
             self.close_sessions()
+            self.close_mcp()
             if self.restart_requested and not self.stop and self.pending:
                 # Messages that arrived but weren't started on yet: into the conversation, so a restart keeps them
                 self.add_user("\n\n".join(self.from_operator(t) for t in self.pending))

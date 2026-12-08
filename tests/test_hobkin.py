@@ -2738,6 +2738,71 @@ def sec_friction():
     p.send_signal(signal.SIGTERM); p.wait(10)
 
 
+@section("helpers")
+def sec_helpers():
+    # the optional helpers (/feature): checks after edits, /undo, skills learned into _shared, the mcp client
+    mock(48762, 100000)
+    h = free_home("helpers")
+    sk = os.path.join(h, "_shared", "skills")
+    for i in range(23):
+        os.makedirs(f"{sk}/how-{i}", exist_ok=True)
+        open(f"{sk}/how-{i}/SKILL.md", "w").write(f"---\nname: how-{i}\ndescription: chore number {i}\nlearned: true\n---\nsteps\n")
+        os.utime(f"{sk}/how-{i}/SKILL.md", (1000 + i, 1000 + i))
+    open(f"{sk}/how-3/SKILL.md", "w").write("---\nname: how-3\ndescription: deploy the staging box\nlearned: true\n---\nssh in\n")
+    os.utime(f"{sk}/how-3/SKILL.md", (1003, 1003))
+    cfg = json.load(open(h + "/_shared/config.json"))
+    cfg["mcp_servers"] = {"hob": {"command": [sys.executable, HOB, "mcp", "kin"], "env": {"HOBKIN_HOME": os.path.join(h, "mcphome")},
+                                  "about": "hobkin's own tools"}}
+    os.makedirs(os.path.join(h, "mcphome", "kin"), exist_ok=True)
+    json.dump({"status": "idle"}, open(os.path.join(h, "mcphome", "kin", "state.json"), "w"))
+    json.dump(cfg, open(h + "/_shared/config.json", "w"))
+    p, a, d = start(h)
+    def do(msg, t=30):      # one message, and wait for its answer (two sent together would be one message)
+        n = outt(d).count("Done. Output") + outt(d).count("echo:")
+        say(d, msg); until(lambda: outt(d).count("Done. Output") + outt(d).count("echo:") > n, t)
+    do('call: write_file {"path": "bad.py", "content": "def f(:\\n    pass\\n"}')
+    check("[checks] a Python file that doesn't parse says so in the same result, with the line",
+          until(lambda: "its check fails: Python" in ctxt(d), 15) and "def f(:" in ctxt(d), ctxt(d)[-400:])
+    do('call: write_file {"path": "good.json", "content": "{\\"a\\": 1}"}'); until(lambda: "good.json" in outt(d) and "Done. Output" in outt(d).split("good.json")[-1], 15)
+    check("[checks] a file that passes adds nothing", "check fails" not in [l for l in ctxt(d).splitlines() if "Created" in l and "good.json" in l][-1])
+    do('call: write_file {"path": "s.sh", "content": "if true; then\\necho x\\n"}')
+    check("[checks] a shell script goes through bash -n", until(lambda: "s.sh (2 lines)\\n[hobkin: the file's saved, but its check fails: bash" in ctxt(d), 15), ctxt(d)[-300:])
+    do('call: write_file {"path": "keep.txt", "content": "one\\n"}'); until(lambda: os.path.exists(d + "/work/keep.txt"), 15)
+    do('call: edit_file {"path": "keep.txt", "old_text": "one", "new_text": "two"}')
+    until(lambda: open(d + "/work/keep.txt").read() == "two\n", 15)
+    do('call: write_file {"path": "new.txt", "content": "fresh"}'); until(lambda: os.path.exists(d + "/work/new.txt"), 15)
+    say(d, "/undo 2"); until(lambda: "/undo: put back" in outt(d), 15)
+    check("[undo] /undo N puts files back as they were (a file it made is gone again), and the agent is told",
+          open(d + "/work/keep.txt").read() == "one\n" and not os.path.exists(d + "/work/new.txt")
+          and until(lambda: "/undo put back 2 change(s)" in ctxt(d), 15), outt(d)[-400:])
+    until(lambda: "echo:" in outt(d).split("/undo: put back")[-1], 15)
+    say(d, "/feature checks off"); until(lambda: "checks off for" in outt(d), 10)
+    do('call: write_file {"path": "bad2.py", "content": "def g(:"}'); until(lambda: "bad2.py" in ctxt(d) and "Done. Output" in outt(d).split("bad2.py")[-1], 15)
+    check("[feature] /feature checks off: no checks, and it's kept in state.json",
+          "check fails" not in ctxt(d).split("bad2.py")[-1] and st_of(d)["features"]["checks"] is False)
+    sp = json.loads(open(d + "/context.jsonl").readline())["content"]
+    check("[learn] the prompt asks for learned skills in _shared/skills, lists the 20 newest learned ones and points at search",
+          "# Skills you learn" in sp and "_shared/skills/NAME/SKILL.md" in sp and "**how-22**" in sp and "**how-0**" not in sp
+          and "3 more learned skills" in sp and "You have no work system" in sp, sp[-1500:])
+    do('call: skill {"name": "deploy staging"}')
+    check("[learn] the skill tool with words finds a learned skill that isn't listed",
+          until(lambda: "these fit" in ctxt(d) and "deploy the staging box" in ctxt(d).split("these fit")[1], 15), ctxt(d)[-400:])
+    do('call: mcp {"server": "hob"}')
+    check("[mcp-client] mcp lists a server's tools (schemas only when asked)",
+          until(lambda: "hob's tools" in ctxt(d), 30) and "**goal**(" in ctxt(d) and "**say**(text: string)" in ctxt(d)
+          and "inputSchema" not in sp, ctxt(d)[-600:])
+    do('call: mcp {"server": "hob", "tool": "say", "arguments": {"text": "hello over mcp"}}')
+    check("[mcp-client] mcp calls a tool and gives back its result",
+          until(lambda: "Said." in ctxt(d), 20) and "hello over mcp" in read_or_empty(os.path.join(h, "mcphome", "kin", "out")), ctxt(d)[-400:])
+    do('call: mcp {"server": "hob", "tool": "say", "arguments": {}}')
+    check("[mcp-client] a tool's error comes back as an error", until(lambda: ctxt(d).count('"is_error": true') >= 1 and "text" in ctxt(d).split("say")[-1], 20))
+    say(d, "/feature learn off"); until(lambda: "learn off for" in outt(d), 10)
+    say(d, "/feature"); until(lambda: "features (/feature NAME on|off)" in outt(d), 10)
+    check("[feature] /feature lists the helpers and where each stands",
+          re.search(r"checks\s+off", outt(d)) and re.search(r"learn\s+off", outt(d)) and re.search(r"mcp\s+on", outt(d)), outt(d)[-500:])
+    p.send_signal(signal.SIGTERM); p.wait(10)
+
+
 @section("mcp", apis=False)
 def sec_mcp():
     # hobkin mcp: the goal and reminders for another harness's agent, and its pushes (Claude Code, say)
