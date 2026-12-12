@@ -85,7 +85,7 @@ message. Or run the file directly: python3 hobkin.py ... More: https://github.co
 
 from __future__ import annotations
 
-__version__ = "0.9.1"
+__version__ = "0.9.2"
 
 import email.utils
 import base64
@@ -1286,10 +1286,12 @@ OWN_FILES_FREE = ("- **Asked to change your instructions,** edit (or create) the
 # skill tool searches the rest, so a big pile costs a line, not a page
 LEARN = ("# Skills you learn\n\nWhen a job taught you how to do something you or another hobkin would otherwise have to "
          "work out again (it took real digging, and it'll come up again: a release's steps, how a system here is driven, "
-         "the fix for a failure that recurs), write it down as a skill once you've reported: "
+         "the fix for a failure that recurs), or you've just done the same steps a second time, write it down as a "
+         "skill once you've reported: "
          "`{shared}/skills/NAME/SKILL.md` (every hobkin here gets it), starting\n\n---\nname: NAME\ndescription: when "
-         "to use it, in a line\nlearned: true\n---\n\nthen the steps, the exact commands and the gotchas (scripts can "
-         "sit beside it). Not for one-offs, or what a README or the code already says{lore}. A skill like it already "
+         "to use it, in a line\nlearned: true\n---\n\nthen the steps, the exact commands and the gotchas. Where the steps "
+         "are mechanical, put them in a script beside it that does them and checks they worked, so next time it's one "
+         "command and SKILL.md says when and how to run it. A skill that let you down: fix it. Not for one-offs, or what a README or the code already says{lore}. A skill like it already "
          "there: improve that one instead of adding a near-copy. Don't want this? `echo '/feature learn off' > "
          "$HOBKIN_DIR/in`.")
 LEARNED_SHOWN = 20
@@ -1360,8 +1362,13 @@ LORE_TIDY = ("You're the librarian of the field lore (the field_lore tool), on i
              "code\" (anyone can read the code, and a copy goes stale). Any intent or reason in them goes into the right "
              "topic first.\n"
              "4. Anything clearly wrong, or about something that's gone: forget it, saying why.\n"
-             "Don't explore files or run commands. When unsure, keep it. REPORT: one line per topic merged, rewritten or "
-             "forgotten, then how many topics there were before and after.")
+             "5. Old topics (the date beside each in the list is when it was last written or confirmed) about hosts, "
+             "services, ports, paths and tools are the likeliest to have gone quietly out of date. Where one quick "
+             "read-only look settles it (ls, systemctl status, a --version), look: still true, write it again unchanged "
+             "(that marks it confirmed); changed, correct it; gone, forget it.\n"
+             "Otherwise don't explore files or run commands, and change nothing outside the lore. When unsure, keep it. "
+             "Topics that have grown long: tighten them to what's still useful. REPORT: one line per topic merged, "
+             "rewritten, confirmed or forgotten, then how many topics there were before and after.")
 REMOTE_CWD = "__HOBKIN_CWD__"
 BROWNIE_BRIEF = ("[from hobkin: you're a brownie (a helper agent, like the household spirit that does the chores unseen). {parent} handed you one well-scoped job and works on while you do it; you have a fresh "
                 "context, and you work fully on your own. Nobody will answer questions, so don't ask any: decide, and say what you assumed. Their "
@@ -5534,7 +5541,8 @@ class Agent:
                         f"{'; from ' + t['source'] if t['source'] else ''}):\n{t['body']}"), False
             if act == "topics":
                 rows = lv.topics(str(inp.get("topic") or ""))
-                return "\n".join(f"{t['topic']}: {clip(' '.join(t['body'].split()), 120, 0)}" for t in rows[:300]) \
+                return "\n".join(f"{t['topic']} ({(t['checked'] or t['at'] or '?')[:10]}): {clip(' '.join(t['body'].split()), 120, 0)}"
+                                 for t in rows[:300]) \
                     or "no topics yet", False
             if act == "remember":
                 entries = inp.get("entries") or ([{"topic": inp.get("topic"), "text": inp.get("text")}]

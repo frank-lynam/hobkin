@@ -1295,6 +1295,11 @@ def sec_lore():
     run("chat", "s1", input='call: field_lore {"action": "alias", "alias": "Linium F", "name": "flynam"}\n')
     check("[lore] field_lore alias joins a name to someone's (their canonical name)", lore.names_of("linium f")
           == ["frank", "flynam", "linium f"], lore.names_of("linium f"))
+    run("chat", "s1", input='call: field_lore {"action": "topics"}\n')
+    res = [b for m in ctx(hs + "/s1") if isinstance(m["content"], list) for b in m["content"] if b.get("type") == "tool_result"][-1]
+    res = res["content"] if isinstance(res["content"], str) else " ".join(c.get("text", "") for c in res["content"])
+    check("[lore] field_lore topics shows when each topic was last written or confirmed (so the tidy sees old ones)",
+          re.search(r"repo/widget/build \(\d{4}-\d\d-\d\d\): ", res), res[:300])
 
 
 @section("lore-one-home", needs=["lore"])
@@ -1389,6 +1394,9 @@ def sec_lore_tidy():
     for _ in range(150):
         if "lore (brownie #" in open(hs + "/s1/out").read(): break
         time.sleep(0.2)
+    import hobkin as hbt
+    check("[lore] the tidy confirms, corrects or forgets old topics about hosts and tools with a quick look",
+          "write it again unchanged" in hbt.LORE_TIDY and "Old topics" in hbt.LORE_TIDY, hbt.LORE_TIDY[-500:])
     check("[lore] the field lore gets a regular tidy by a librarian brownie, stamped so one hobkin a machine does it",
           "lore (brownie #" in open(hs + "/s1/out").read() and os.path.exists(hs + "/_shared/lore-tidied"),
           open(hs + "/s1/out").read()[-600:])
@@ -2784,6 +2792,8 @@ def sec_helpers():
     check("[learn] the prompt asks for learned skills in _shared/skills, lists the 20 newest learned ones and points at search",
           "# Skills you learn" in sp and "_shared/skills/NAME/SKILL.md" in sp and "**how-22**" in sp and "**how-0**" not in sp
           and "3 more learned skills" in sp and "You have no work system" in sp, sp[-1500:])
+    check("[learn] doing the same steps a second time is a reason to write a skill, and mechanical steps go in a script",
+          "same steps a second time" in sp and "put them in a script beside it" in sp, sp[-1500:])
     do('call: skill {"name": "deploy staging"}')
     check("[learn] the skill tool with words finds a learned skill that isn't listed",
           until(lambda: "these fit" in ctxt(d) and "deploy the staging box" in ctxt(d).split("these fit")[1], 15), ctxt(d)[-400:])
