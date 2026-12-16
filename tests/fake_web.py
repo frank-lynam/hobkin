@@ -57,6 +57,18 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, "".join(f"line {i}\n" for i in range(1, 1001)), "text/plain")
         if path == "/data.json":
             return self.send(200, json.dumps({"team": "blue", "deploys": [1, 2]}), "application/json")
+        if path == "/api/issues":                            # a tracker's API: clutter round what matters
+            return self.send(200, json.dumps({"expand": "names,schema", "self": "http://t/rest/search", "total": 2, "issues": [
+                {"key": "OPS-1", "self": "http://t/rest/issue/1", "fields": {"summary": "Rotate the certs", "assignee": None,
+                 "labels": [], "status": {"name": "In Progress", "iconUrl": "http://t/i.png"}, "description": "First line\nsecond line"}},
+                {"key": "OPS-2", "self": "http://t/rest/issue/2", "fields": {"summary": "Patch the hosts", "assignee": None,
+                 "labels": ["urgent"], "status": {"name": "To Do", "iconUrl": "http://t/i.png"}}}]}), "application/json")
+        if path == "/wiki/long-page":                        # a wiki page: menus all round, the article in #main-content
+            nav = "".join(f'<li><a href="/space/{i}">Space {i}</a></li>' for i in range(40))
+            return self.send(200, f"""<html><head><title>Runbook</title></head><body><nav id="sidebar"><ul>{nav}</ul></nav>
+<div id="main-content" class="wiki-content"><h1>Runbook</h1><p>Intro, see <a href="/policy">the policy</a>.</p>
+<h2>Deploying</h2><p>Run <a href="/deploy">deploy</a> on a Tuesday.</p><h3>Rollback</h3><p>Undo it.</p>
+<h2>Monitoring</h2><p>Watch the graphs.</p></div><footer>Footer stuff</footer></body></html>""")
         if path == "/img.png":
             return self.send(200, PNG, "image/png")
         if path == "/refresh":

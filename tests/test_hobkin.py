@@ -956,8 +956,30 @@ def sec_web():
           and "[2] http://127.0.0.1:48790/runbook" in page and "alert" not in page and "- check the dashboard" in page, page)
     page = tool("fetch_url", {"url": W + "/long", "offset": 401, "limit": 100}, "lines 401-500 of 1000")
     check("[web] long pages come in parts", "line 401" in page and "500 more lines (offset=501)" in page, page[-200:])
-    page = tool("fetch_url", {"url": W + "/data.json"}, '\\"team\\": \\"blue\\"')
-    check("[web] JSON pretty-printed", '"deploys": [' in page, page)
+    page = tool("fetch_url", {"url": W + "/data.json"}, "team: blue")
+    check("[web] JSON as an outline", "deploys: [1, 2]" in page, page)
+    page = tool("fetch_url", {"url": W + "/api/issues"}, "OPS-1")
+    check("[web] API JSON trimmed: no nulls, empty lists, self-links, expand lists or icons; text over lines kept",
+          "summary: Rotate the certs" in page and "name: In Progress" in page and "assignee" not in page
+          and "self" not in page and "iconUrl" not in page and "expand" not in page and "labels: [urgent]" in page
+          and "description: |" in page and "second line" in page, page)
+    page = tool("fetch_url", {"url": W + "/api/issues", "select": "issues.*.fields.summary"}, "Patch the hosts")
+    check("[web] select a JSON path, * for every item", "- Rotate the certs\\n- Patch the hosts" in json.dumps(page)
+          and "OPS-1" not in page, page)
+    page = tool("fetch_url", {"url": W + "/api/issues", "raw": True}, '\\"expand\\": \\"names,schema\\"')
+    check("[web] raw: exactly as sent", '"self": "http://t/rest/search"' in page, page)
+    page = tool("fetch_url", {"url": W + "/api/issues", "select": "issues.5.key"}, "no '5' on the way")
+    check("[web] a JSON path that isn't there says which step", True)
+    page = tool("fetch_url", {"url": W + "/wiki/long-page", "select": "#main-content"}, "Watch the graphs")
+    check("[web] select an element: only its text, its own links numbered from 1",
+          "Space 3" not in page and "Footer" not in page and "the policy [1]" in page and "[1] http://127.0.0.1:48790/policy" in page
+          and "[2] http://127.0.0.1:48790/deploy" in page and "[3]" not in page, page)
+    page = tool("fetch_url", {"url": W + "/wiki/long-page", "select": "deploying"}, "on a Tuesday")
+    check("[web] select a heading's words: its section, smaller headings included, to the next heading as big",
+          "## Deploying" in page and "### Rollback" in page and "Monitoring" not in page and "Intro" not in page
+          and "deploy [1]" in page, page)
+    page = tool("fetch_url", {"url": W + "/wiki/long-page", "select": ".nothing-here"}, "Ids on the page")
+    check("[web] a select that matches nothing lists the page's ids", "div#main-content" in page and "nav#sidebar" in page, page)
     tool("fetch_url", {"url": W + "/img.png", "save_as": "dl/dot.png"}, "Saved http://127.0.0.1:48790/img.png")
     check("[web] save_as downloads the file", open(d + "/work/dl/dot.png", "rb").read().startswith(b"\x89PNG"))
     page = tool("fetch_url", {"url": W + "/refresh"}, "Team Wiki: Deploys")

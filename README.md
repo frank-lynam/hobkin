@@ -611,8 +611,19 @@ default; the agent can ask for any longer timeout on a command),
   images.
 - **`fetch_url`** reads a web page as text: headings, lists and tables kept,
   scripts and menus' styling dropped, links numbered with a list at the end. Long
-  pages come in parts (`offset`, `limit`), JSON is pretty-printed, and
-  `save_as` downloads anything else (a PDF, an image) into the workspace.
+  pages come in parts (`offset`, `limit`), and `save_as` downloads anything else
+  (a PDF, an image) into the workspace.
+  - **JSON** comes as a short outline (`key: value`, `-` for list items), with
+    what APIs pad it with left out: nulls, empty values, `self` links, `_links`,
+    `expand` lists, avatars and icons, URL templates. Shorter than
+    indented JSON even before anything is trimmed.
+    `raw: true` shows anything exactly as sent (for JSON to send back).
+  - **`select`** picks part: on a page an element (`#main-content`, `.wiki-content`,
+    `article`, `div.post`) or a heading's words (that section); in JSON a path
+    (`issues.*.fields.summary`, `values.0.id`). Only the part's own links are
+    listed. A page whose layout you know (put it in the skill for that site)
+    then costs a fraction of the whole; when nothing matches, the page's ids are
+    listed to choose from.
 - **`web_search`** searches DuckDuckGo and returns the top ten results: title,
   URL, snippet.
 - **`session`** keeps an interactive program running between calls: a debugger

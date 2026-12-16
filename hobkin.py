@@ -85,7 +85,7 @@ message. Or run the file directly: python3 hobkin.py ... More: https://github.co
 
 from __future__ import annotations
 
-__version__ = "0.9.2"
+__version__ = "0.9.3"
 
 import email.utils
 import base64
@@ -137,7 +137,7 @@ import urllib.request
 #   helpers       time and text helpers, files
 #   config        config.json, warnings, secrets, skills, the shared folder, shared incidents (holds), the lock
 #   safe mode     Landlock: commands write only in the workspace, no TCP, no signals (what the kernel allows)
-#   web           pages as text, client certificates, SSO, search (for fetch_url, web_search)
+#   web           pages as text (or part of one), API JSON trimmed to an outline, client certificates, SSO, search
 #   mcp client    MCP servers' tools for the agent's `mcp` tool: stdio or streamable HTTP, schemas only when asked
 #   model api     HTTP, errors, rate-limit hints, and Model (the Anthropic and OpenAI styles)
 #   agent         the Agent: setup, limits, the host, safe mode, break glass, shared incidents, context file, output, input,
@@ -645,11 +645,18 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {"cancel": {"type": "integer", "description": "Id of a reminder to cancel."}}}},
     {"name": "fetch_url",
      "description": ("Read a web page as text, with its links numbered so you can follow them (or a JSON / plain "
-                     "text URL). Long pages come in parts: use offset for more. Internal sites that need a client "
+                     "text URL). Long pages come in parts: use offset for more. JSON is shown trimmed and as an "
+                     "outline (no nulls, empty values or API self-links); raw shows anything exactly as sent. select "
+                     "picks part of it, so a page you know costs less. Internal sites that need a client "
                      "certificate or an SSO login work when they're set up in config. save_as downloads the file "
                      "instead (a PDF, an image: then view_image it)."),
      "input_schema": {"type": "object", "properties": {
          "url": {"type": "string"},
+         "select": {"type": "string", "description": (
+             "Only this part. A page: an element (#id, .class, tag, tag.class, tag#id; every match) or a heading's "
+             "words (that section, down to the next heading as big). JSON: a path of keys and indexes, * for every "
+             "item (issues.*.fields.summary).")},
+         "raw": {"type": "boolean", "description": "The text exactly as sent (no outline or trimming)."},
          "offset": {"type": "integer", "description": "First line to show (1 = the start)."},
          "limit": {"type": "integer", "description": "How many lines to show (default 400)."},
          "save_as": {"type": "string", "description": "Save the raw file at this path instead of showing it."}},
@@ -2114,7 +2121,7 @@ SAFE_MODE = ("# Safe mode\n\nYou're on a system people depend on, so you're in s
              "here: you work out what's wrong and what would fix it; they run it; the logs bring the results back.")
 
 
-# ---- web: pages as text, client certificates, SSO, search (for fetch_url, web_search)
+# ---- web: pages as text (or part of one), API JSON trimmed to an outline, client certificates, SSO, search (for fetch_url, web_search)
 
 WEB_AGENT = f"Mozilla/5.0 (X11; Linux x86_64) hobkin/{__version__}"
 WEB_MAX = 10 * 1024 * 1024
@@ -2128,15 +2135,41 @@ class PageText(html.parser.HTMLParser):
     BLOCK = {"p", "div", "section", "article", "header", "footer", "main", "nav", "aside", "ul", "ol", "table",
              "tr", "blockquote", "pre", "dl", "dt", "dd", "hr", "form", "fieldset", "figure", "figcaption", "h1",
              "h2", "h3", "h4", "h5", "h6", "li", "br", "body"}
+    TAGS = BLOCK | {"a", "span", "code", "td", "th", "tbody", "thead", "em", "strong", "b", "i", "label", "time", "small"}
 
-    def __init__(self, base):
+    def __init__(self, base, select=None):
         super().__init__(convert_charrefs=True)
         self.base, self.out, self.links, self.skip, self.pre = base, [], [], 0, 0
         self.title, self.in_title, self.href = "", False, None
         self.forms, self.form, self.refresh, self.onload_submit = [], None, None, False
+        # select: an element (tag, #id, .class and their pairs), whose text is cut out of the rest as it's read
+        # (spans of self.out); anything else is a heading's words, cut out of the finished text (text())
+        self.select = (select or "").strip()
+        m = re.fullmatch(r"([a-zA-Z][\w-]*)?(?:#([\w:.-]+?))?(?:\.([\w-]+))?", self.select) if self.select else None
+        # (a bare word is an element only if it's one: "main", "article"; "deploying" is a heading's words)
+        self.sel = m.groups() if (m and any(m.groups()) and (self.select[0] in "#." or m.group(2) or m.group(3)
+                                                            or m.group(1).lower() in self.TAGS)) else None
+        self.cap, self.cap_tag, self.cap_start, self.spans, self.ids = 0, None, 0, [], []
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
+        if a.get("id") and len(self.ids) < 30 and tag not in self.SKIP:
+            self.ids.append(f"{tag}#{a['id']}")
+        if self.sel and self.cap:
+            self.cap += tag == self.cap_tag
+        elif self.sel and (not self.sel[0] or self.sel[0] == tag) and (not self.sel[1] or a.get("id") == self.sel[1]) \
+                and (not self.sel[2] or self.sel[2] in (a.get("class") or "").split()):
+            self.cap, self.cap_tag, self.cap_start = 1, tag, len(self.out)
+        self.open_tag(tag, a)
+
+    def handle_endtag(self, tag):
+        self.close_tag(tag)
+        if self.cap and tag == self.cap_tag:
+            self.cap -= 1
+            if not self.cap:
+                self.spans.append((self.cap_start, len(self.out)))
+
+    def open_tag(self, tag, a):
         if tag in self.SKIP:
             self.skip += 1
         if tag == "title":
@@ -2174,7 +2207,7 @@ class PageText(html.parser.HTMLParser):
         elif tag == "a" and a.get("href") and not a["href"].startswith(("javascript:", "#")):
             self.href = urllib.parse.urljoin(self.base, a["href"])
 
-    def handle_endtag(self, tag):
+    def close_tag(self, tag):
         if tag in self.SKIP and self.skip:
             self.skip -= 1
         if tag == "title":
@@ -2201,11 +2234,43 @@ class PageText(html.parser.HTMLParser):
             self.out.append("\n".join("    " + l for l in data.split("\n")) if self.pre else re.sub(r"\s+", " ", data))
 
     def text(self):
-        lines = [l.strip() if not l.startswith("    ") else l.rstrip() for l in "".join(self.out).split("\n")]
-        body = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
-        body = re.sub(r"\n\n(?=- |\| )", "\n", body)        # list items and table rows stay together
+        """The page as text; with select, only that part (its links renumbered from 1), or None if nothing matched."""
+        def tidy(out):
+            lines = [l.strip() if not l.startswith("    ") else l.rstrip() for l in "".join(out).split("\n")]
+            body = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+            return re.sub(r"\n\n(?=- |\| )", "\n", body)        # list items and table rows stay together
+        links = self.links
+        if self.sel:
+            body = "\n\n".join(t for t in (tidy(self.out[a:b]) for a, b in self.spans) if t)
+        else:
+            body = tidy(self.out)
+        if self.select and not self.sel:                    # a heading's words: its section
+            lines, want, start, level = body.split("\n"), self.select.lower(), None, 0
+            for i, l in enumerate(lines):
+                m = re.match(r"(#{1,6}) ", l)
+                if m and start is None and want in l.lower():
+                    start, level = i, len(m.group(1))
+                elif m and start is not None and len(m.group(1)) <= level:
+                    lines = lines[start:i]
+                    break
+            else:
+                lines = lines[start:] if start is not None else []
+            body = "\n".join(lines).strip()
+        if self.select:
+            if not body:
+                return None
+            used = []
+            def renumber(m):
+                n = int(m.group(1))
+                if not 0 < n <= len(self.links):
+                    return m.group(0)
+                if n not in used:
+                    used.append(n)
+                return f" [{used.index(n) + 1}]"
+            body = re.sub(r" \[(\d+)\]", renumber, body)
+            links = [self.links[n - 1] for n in used]
         head = f"# {self.title.strip()}\n\n" if self.title.strip() else ""
-        tail = ("\n\nLinks:\n" + "\n".join(f"[{i}] {u}" for i, u in enumerate(self.links, 1))) if self.links else ""
+        tail = ("\n\nLinks:\n" + "\n".join(f"[{i}] {u}" for i, u in enumerate(links, 1))) if links else ""
         return head + body + tail
 
     def sso_step(self):
@@ -2217,6 +2282,76 @@ class PageText(html.parser.HTMLParser):
             if f["fields"] and not f["visible"] and (self.onload_submit or looks_like_sso):
                 return f["method"], f["action"], urllib.parse.urlencode(f["fields"]).encode()
         return ("get", self.refresh, None) if self.refresh else None
+
+
+# What API JSON carries that an agent never reads: back-links to the object itself, link and expansion tables, avatar
+# image sets (Jira, Confluence, GitHub and the like). Nulls, empty values and URL templates ("...{/other_user}") go too.
+JSON_CLUTTER = {"self", "_links", "_expandable", "expand", "avatarUrls", "iconUrl", "avatar_url", "gravatar_id"}
+
+
+def json_trim(v):
+    """JSON without the clutter (JSON_CLUTTER, nulls, empty strings, lists and objects); list items all stay
+    (their positions mean something)."""
+    if isinstance(v, dict):
+        out = {}
+        for k, x in v.items():
+            if k in JSON_CLUTTER or (isinstance(x, str) and k.endswith("_url") and "{" in x):
+                continue
+            x = json_trim(x)
+            if x is not None and x != "" and x != [] and x != {}:
+                out[k] = x
+        return out
+    return [json_trim(x) for x in v] if isinstance(v, list) else v
+
+
+def json_select(v, path: str):
+    """The part of v at a dotted path of keys and list indexes; * takes every item of a list (or value of an
+    object). Raises KeyError naming the step that isn't there."""
+    for i, step in enumerate(p for p in path.strip().strip(".").split(".") if p):
+        rest = ".".join(path.strip().strip(".").split(".")[i + 1:])
+        if step == "*":
+            items = v if isinstance(v, list) else list(v.values()) if isinstance(v, dict) else None
+            if items is None:
+                raise KeyError(step)
+            return [json_select(x, rest) if rest else x for x in items]
+        if isinstance(v, list) and re.fullmatch(r"-?\d+", step) and -len(v) <= int(step) < len(v):
+            v = v[int(step)]
+        elif isinstance(v, dict) and step in v:
+            v = v[step]
+        else:
+            raise KeyError(step)
+    return v
+
+
+def json_outline(v, pad: str = "") -> list[str]:
+    """JSON as an indented outline (YAML-like: key: value, - for list items, | for text over several lines):
+    about half the tokens of indented JSON, and easier to read."""
+    def scalar(x):
+        if isinstance(x, str):
+            plain = x and x == x.strip() and x not in ("true", "false", "null") and not re.fullmatch(r"-?[\d.]+", x) \
+                and not x.startswith(("[", "{", "- ", "|", '"'))
+            return x if plain else json.dumps(x, ensure_ascii=False)
+        if isinstance(x, (dict, list)):                     # only ever empty here
+            return "{}" if isinstance(x, dict) else "[]"
+        return json.dumps(x)
+    def inline(x):                                          # a short list of plain values goes on one line
+        return isinstance(x, list) and all(not isinstance(y, (dict, list)) for y in x) and \
+            len(", ".join(map(scalar, x))) < 80
+    def item(key, x, pad):                                  # key None: a list item
+        lead = pad + ("-" if key is None else f"{key}:")
+        if isinstance(x, (dict, list)) and x and not inline(x):
+            sub = json_outline(x, pad + "  ")
+            return [lead + " " + sub[0][len(pad) + 2:]] + sub[1:] if key is None else [lead] + sub
+        if isinstance(x, list) and x:
+            return [f"{lead} [{', '.join(map(scalar, x))}]"]
+        if isinstance(x, str) and "\n" in x:
+            return [lead + " |"] + [pad + "  " + l for l in x.split("\n")]
+        return [f"{lead} {scalar(x)}"]
+    if isinstance(v, dict):
+        return [l for k, x in v.items() for l in item(k, x, pad)] if v else [pad + "{}"]
+    if isinstance(v, list):
+        return [l for x in v for l in item(None, x, pad)] if v else [pad + "[]"]
+    return [pad + scalar(v)]
 
 
 def tls_context(cert):
@@ -4619,7 +4754,8 @@ class Agent:
             "skill": lambda: self.open_skill(s("name")),
             "goal": lambda: self.tool_goal(inp),
             "view_image": lambda: self.view_image(s("path")),
-            "fetch_url": lambda: self.fetch_url(s("url"), inp.get("offset"), inp.get("limit"), inp.get("save_as")),
+            "fetch_url": lambda: self.fetch_url(s("url"), inp.get("offset"), inp.get("limit"), inp.get("save_as"),
+                                                inp.get("select"), bool(inp.get("raw"))),
             "web_search": lambda: self.web_search(s("query")),
             "session": lambda: self.tool_session(inp),
             "brownie": lambda: self.tool_brownie(s("task"), bool(inp.get("wait")), bool(inp.get("fork")),
@@ -6564,11 +6700,11 @@ class Agent:
         return final, ctype, body
 
     def fetch_url(self, url: str, offset: int | None = None, limit: int | None = None,
-                  save_as: str | None = None) -> ToolResult:
+                  save_as: str | None = None, select: str | None = None, raw: bool = False) -> ToolResult:
         if not re.match(r"https?://", url):
             return "fetch_url reads http:// and https:// URLs (for a local file, use read_file).", True
-        cache = getattr(self, "_pages", {})
-        if save_as or url not in cache or not offset:
+        cache, key = getattr(self, "_pages", {}), (url, select or "", raw)
+        if save_as or key not in cache or not offset:
             try:
                 final, ctype, body = self.web_get(url)
             except urllib.error.HTTPError as e:
@@ -6586,23 +6722,34 @@ class Agent:
                 open(full, "wb").write(body)
                 return f"Saved {final} ({ctype or 'unknown type'}, {len(body) // 1024} KB) to {full}", False
             charset = re.search(r"charset=([\w-]+)", ctype)
-            raw = body.decode(charset.group(1) if charset else "utf-8", errors="replace")
-            if "html" in ctype:
-                page = PageText(final)
-                page.feed(raw)
+            got = body.decode(charset.group(1) if charset else "utf-8", errors="replace")
+            if raw and ("html" in ctype or "json" in ctype or ctype.startswith("text/") or not ctype):
+                text = got
+            elif "html" in ctype:
+                page = PageText(final, select)
+                page.feed(got)
                 text = page.text()
+                if text is None:
+                    return (f"Nothing on {final} matches select {select!r}. Ids on the page: "
+                            f"{', '.join(page.ids) or 'none'}. Or a heading's words; or no select for all of it."), True
             elif "json" in ctype:
                 try:
-                    text = json.dumps(json.loads(raw), indent=1, ensure_ascii=False)
+                    data = json.loads(got)
+                    if select:
+                        data = json_select(data, select)
+                    trimmed = json_trim(data)
+                    text = "\n".join(json_outline(trimmed if trimmed not in ({}, []) or data in ({}, []) else data))
+                except KeyError as e:
+                    return f"{final}: there's no {e.args[0]!r} on the way to {select!r} in that JSON.", True
                 except ValueError:
-                    text = raw
+                    text = got
             elif ctype.startswith("text/") or not ctype:
-                text = raw
+                text = got
             else:
                 return (f"{final} is {ctype} ({len(body) // 1024} KB), not text. To keep it, fetch it again "
                         "with save_as (then view_image it if it's an image)."), True
-            self._pages = cache = {url: (final, text)}          # only the latest page, for paging
-        final, text = cache[url]
+            self._pages = cache = {key: (final, text)}          # only the latest page, for paging
+        final, text = cache[key]
         lines = text.splitlines()
         start, count = max(1, int(offset or 1)), max(1, int(limit or 400))
         chunk, end = lines[start - 1:start - 1 + count], min(len(lines), start - 1 + count)
