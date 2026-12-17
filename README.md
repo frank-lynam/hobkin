@@ -188,7 +188,7 @@ tmux, or a systemd user service.
 | `config.json` | Optional per-agent settings over the shared ones. |
 | `*.md` | Optional per-agent instructions; replace shared files of the same name. Chores put theirs here as `CHORE-<name>.md`. |
 | `undo/` | What files held before the file tools changed them, for `/undo` (the last 200 changes). |
-| `archive/` | At each compaction, the old conversation (`context-*.jsonl`, messages only) and its `out` log (`out-*.log`). Deleted after 30 days, except the newest. |
+| `archive/` | At each compaction, the old conversation (`context-*.jsonl`, messages only) and its `out` log (`out-*.log`). All but the newest are gzipped at the next compaction (`zgrep`; an out log once the history has read it), and deleted after 30 days. |
 | `jobs/` | Background jobs' output and exit codes; a finished job's folder goes after 30 days. |
 | `skills/` | Its own skills (a hearthboard worker's board skill goes here). |
 | `.chat_history` | What you've typed in `hobkin chat` (↑ brings it back). |
@@ -682,7 +682,18 @@ default; the agent can ask for any longer timeout on a command),
   see it's where it meant to be. It waits up to `timeout` (120 s), then shows the
   screen so far; with no command it just shows the screen. A command that stops at
   a password or code prompt is handed back to you to type. Announce-first applies,
-  as in bash.
+  as in bash. In a pane that isn't at a shell prompt (sqlplus, psql, a REPL), where
+  a marker would be garbage, what it sends is typed exactly as given, lines and all,
+  and it's done when the screen goes quiet for `quiet` seconds (2) or `until` (a
+  regex, like the prompt `SQL> $`) shows up. That's `raw`, on by itself when tmux
+  says the pane is running something other than a shell; the agent says `raw: true`
+  for one inside ssh. `title` names a pane, for the agent's own reference. Chat
+  shows pane calls only from its `tools` level, like the rest.
+- **Aliases** (`"aliases": {"python3": "python3.12"}` in config.json): a command
+  under another name for the agent's own commands (bash, jobs, sessions, its tools),
+  for a machine whose python3 isn't the one to use, so it needn't remember. Each is
+  a small script in its `bin/`, first on their PATH. Not in panes (they're your
+  shells) or on a `host`.
 - **Peer review:** the instructions lean into it. When a hobkin finishes something
   that matters, it asks another running hobkin to review it (`hobkin list` for
   who's up, `hobkin send NAME "[review] ..."` with where the work is and what to

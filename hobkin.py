@@ -85,12 +85,13 @@ message. Or run the file directly: python3 hobkin.py ... More: https://github.co
 
 from __future__ import annotations
 
-__version__ = "0.9.3"
+__version__ = "0.9.4"
 
 import email.utils
 import base64
 import concurrent.futures
 import ctypes
+import gzip
 import errno
 import difflib
 import fcntl
@@ -324,6 +325,10 @@ DEFAULT_CONFIG = {
     # or {"NAME": {"url": "https://host/mcp", "headers": {"Authorization": "Bearer ${SECRET_NAME}"}}} (streamable
     # HTTP). ${NAME} comes from secrets.env. They run here, sandboxed like commands in safe mode.
     "mcp_servers": {},
+    # Commands under another name, for the agent's commands (bash, jobs, sessions, its tools; not panes, which are its
+    # people's own shells): {"python3": "python3.12"} when the python to use isn't the one called python3, so it
+    # needn't remember. Each is a small script in the agent's bin/, first on its PATH: `exec python3.12 "$@"`.
+    "aliases": {},
 }
 
 
@@ -341,7 +346,7 @@ CONFIG_TYPES = {"model": (str, type(None)), "models": dict, "operator": (str, ty
                 "break_glass": (dict, type(None)), "chores": (dict, type(None)), "chore_dirs": list,
                 "host": (str, type(None)), "ssh": (str, type(None)), "brownie": (dict, type(None)),
                 "projects": (list, type(None)), "checks": (dict, bool, type(None)), "undo": bool,
-                "learn_skills": bool, "mcp_servers": (dict, type(None))}
+                "learn_skills": bool, "mcp_servers": (dict, type(None)), "aliases": (dict, type(None))}
 
 
 MODEL_TYPES = {"api": str, "base_url": str, "model": str, "key_env": (str, type(None)), "key_file": (str, type(None)),
@@ -738,21 +743,33 @@ TOOLS = [
 # With tmux: run a command in one of its people's panes (often an ssh session, logged in with their credentials)
 PANE_TOOL = {
     "name": "pane",
-    "description": ("Run a bash command in a tmux pane your people point you at (by its id, like %3, or a target like "
+    "description": ("Run a command in a tmux pane your people point you at (by its id, like %3, or a target like "
                     "main:1.0): typed in as if they'd typed it, so it runs wherever that pane is (an ssh session on "
-                    "another machine, as them). You get its output and exit code back. One line; it waits up to "
-                    "`timeout` (120 s), then shows the screen so far (call again with no command to look again). With no "
-                    "command, it just shows the screen."),
+                    "another machine, as them). In a shell you get its output and exit code back (one line; it waits up "
+                    "to `timeout`, 120 s, then shows the screen so far: call again with no command to look again). In "
+                    "anything else (sqlplus, psql, a REPL: `raw`, on by itself when the pane isn't running a shell) it's "
+                    "typed exactly as given, lines and all, and you get what it printed once the screen goes quiet "
+                    "for `quiet` seconds (2) or `until` (a regex, e.g. its prompt: 'SQL> $') shows up. With no "
+                    "command, it just shows the screen. `title` names the pane (its header shows it) for your own "
+                    "reference: what's in it, what it's for."),
     "input_schema": {"type": "object", "properties": {
         "target": {"type": "string", "description": "The pane: %3, main:1.0, ..."},
         "command": {"type": "string"},
         "timeout": {"type": "integer"},
+        "raw": {"type": "boolean", "description": "Typed as given, no end marker: for a pane not at a shell prompt "
+                                                  "(on by itself when tmux sees it isn't running one; say it for one "
+                                                  "inside ssh). false: a shell, whatever tmux sees."},
+        "until": {"type": "string", "description": "raw: done when this regex matches the new output's last line."},
+        "quiet": {"type": "number", "description": "raw: done after this many seconds with nothing new (2)."},
+        "title": {"type": "string", "description": "Set the pane's title."},
         "announced": {"type": "string", "description": "As for bash: where you announced an outward-facing command."}},
         "required": ["target"]}}
 
 # The end of a pane command, as it prints (the typed line spells it differently, so it can't match itself); the end
 # of a screen asking for something only its person may type
 PANE_DONE = "__HOBKIN_DONE_{nonce}__"
+# What tmux calls a pane at a shell prompt (where the end marker works): anything else gets raw typing
+PANE_SHELLS = {"bash", "zsh", "sh", "dash", "ksh", "mksh", "ash", "ssh", "mosh-client", "su", "sudo"}
 ASKS_SECRET = re.compile(r"(?i)(password|passphrase|passcode|verification code|one-time|otp|token|pin)[^\n]{0,40}[:?]\s*$")
 
 
@@ -1385,7 +1402,9 @@ BROWNIE_BRIEF = ("[from hobkin: you're a brownie (a helper agent, like the house
 STAGE = ("# tmux panes\n\nYour people work in tmux (sessions: {sessions}). When they point you at a pane (%3, main:1.0), "
          "often one where they're logged in somewhere (ssh with their own credentials), the `pane` tool runs commands "
          "in it. You're acting as them there: take the care they would, and announce what leaves the machine just as "
-         "with bash. Check the pane's header (what it's running, its title) says you're where you mean to be. If "
+         "with bash. Check the pane's header (what it's running, its title) says you're where you mean to be; name a "
+         "pane with `title` when that helps you keep them apart. In a program that isn't a shell (sqlplus, a REPL), "
+         "what you send is typed as it is (`raw`). If "
          "something asks for a password or a code, ask them to type it in the pane, never for the secret itself.")
 FORK_BRIEF = ("[from hobkin: you're a fork of {parent}: a copy of it from this moment, everything it knew included, now "
               "working on your own and in parallel with it (it carries on with everything else; leave that to it). Your "
@@ -4921,7 +4940,31 @@ class Agent:
         env.update(chore_vars(self.cfg))                       # the chores' settings, for their spells and tools
         if not self.host():
             env["GIT_CONFIG_GLOBAL"] = self.git_config(env.get("GIT_CONFIG_GLOBAL"))
+            if self.cfg.get("aliases"):
+                env["PATH"] = self.alias_bin() + os.pathsep + env.get("PATH", "")
         return env
+
+    def alias_bin(self) -> str:
+        """The agent's bin/: a script for each of config's aliases ({"python3": "python3.12"}: `exec python3.12 "$@"`),
+        first on its commands' PATH. The target is found on the PATH as it was, so an alias can't call itself."""
+        path, want = self.p("bin"), {}
+        for name, target in (self.cfg.get("aliases") or {}).items():
+            if not re.fullmatch(r"[\w.+-]+", str(name)) or not str(target or "").strip():
+                continue
+            words = shlex.split(str(target))
+            found = shutil.which(words[0], path=os.environ.get("PATH")) if os.sep not in words[0] else words[0]
+            want[name] = ("#!/bin/sh\n# hobkin: config.json's aliases\nexec " + shlex.join([found or words[0], *words[1:]])
+                          + ' "$@"\n')
+        os.makedirs(path, exist_ok=True)
+        for name in os.listdir(path):
+            if name not in want:
+                os.remove(os.path.join(path, name))
+        for name, text in want.items():
+            f = os.path.join(path, name)
+            if read(f) != text:
+                write_atomic(f, text)
+            os.chmod(f, 0o755)
+        return path
 
     def git_config(self, theirs: str | None) -> str:
         """A global git config for its commands: a commit identity (hobkin ID), then the real global config included,
@@ -7210,7 +7253,7 @@ class Agent:
         shutil.copyfile(self.p("out"), old_log)              # out holds the current context's story only
         open(self.p("out"), "w").close()                      # truncated in place, so tail -F and chat follow
         text += (f"\n\n(Your whole earlier conversation is saved in {archived}, one message per line: grep it if "
-                 "you need a detail the note doesn't have.)")
+                 "you need a detail the note doesn't have; the ones before it are gzipped: zgrep them.)")
         self.librarian(note)                                 # from the conversation that's about to go
         self.messages = [{"role": "user", "content": [{"type": "text", "text": text}]}]
         self.snap = None                                     # a new conversation: memory, goal and the rest as they are now
@@ -7228,8 +7271,8 @@ class Agent:
         self.prune()
 
     def prune(self) -> None:
-        """Delete archives and finished jobs' folders older than KEEP_DAYS (the newest archive stays: the
-        context points at it)."""
+        """Delete archives and finished jobs' folders older than KEEP_DAYS, and gzip the rest but the newest (the
+        context points at it, plain). An out log waits for the history to have read it, for either."""
         cutoff = time.time() - KEEP_DAYS * 86400
         history = getattr(self, "history", None)
         if history is not None:                         # catch the history up (a second at most: another hobkin
@@ -7238,12 +7281,22 @@ class Agent:
             except Exception:
                 pass
         names = sorted(os.listdir(self.p("archive"))) if os.path.isdir(self.p("archive")) else []
-        newest = {max((n for n in names if n.startswith(k)), default=None) for k in ("context-", "out-")}
+        newest = {max((n for n in names if n.startswith(k) and not n.endswith(".gz")), default=None)
+                  for k in ("context-", "out-")}
         for name in names:
             f = self.p(f"archive/{name}")
-            if name not in newest and os.path.isfile(f) and os.path.getmtime(f) < cutoff:
-                if history is not None and name.startswith("out-") and not history.has_read(f):
-                    continue                            # not in the history yet: kept until it is
+            if name in newest or not os.path.isfile(f):
+                continue
+            if history is not None and name.startswith("out-") and not name.endswith(".gz") and not history.has_read(f):
+                continue                                # not in the history yet: kept until it is
+            if os.path.getmtime(f) < cutoff:
+                os.remove(f)
+            elif not name.endswith(".gz"):              # older than the newest: gzipped (a tenth of the room; zgrep
+                with open(f, "rb") as src, gzip.open(f + ".gz.part", "wb") as dst:   # reads it), its time kept
+                    shutil.copyfileobj(src, dst)
+                st = os.stat(f)
+                os.utime(f + ".gz.part", (st.st_atime, st.st_mtime))
+                os.replace(f + ".gz.part", f + ".gz")
                 os.remove(f)
         running = {j["dir"] for j in (self.state.get("jobs") or {}).values()}
         for name in os.listdir(self.p("jobs")) if os.path.isdir(self.p("jobs")) else []:
@@ -7493,23 +7546,33 @@ class Agent:
         return hasattr(self, "cfg") and not self.cfg.get("safe_mode") and bool(shutil.which("tmux"))
 
     def tool_pane(self, inp: dict) -> ToolResult:
-        """The pane tool: a command typed into a tmux pane, its output and exit code back (see PANE_TOOL). An end
-        marker printed after it says when it's done, even in a remote shell; the output is what's between the typed
-        line and the marker, from the pane's history."""
+        """The pane tool: a command typed into a tmux pane, its output back (see PANE_TOOL). At a shell, an end marker
+        printed after it says when it's done and with what exit code, even in a remote shell; the output is what's
+        between the typed line and the marker, from the pane's history. Raw (a program that isn't a shell: sqlplus,
+        a REPL), the text is typed as given and it's done when the screen goes quiet or `until` matches."""
         target = str(inp.get("target") or "").strip()
-        r = self.tmux_run("display", "-p", "-t", target, "#{pane_id} (#{pane_current_command}: #{pane_title})")
+        r = self.tmux_run("display", "-p", "-t", target, "#{pane_id}\t#{pane_current_command}\t#{pane_title}")
         if not target or r.returncode or not r.stdout.startswith("%"):   # (tmux says nothing, and 0, for a %id that's gone)
             return f"No pane {target!r}: {r.stderr.strip() or 'give its id, like %3'}", True
-        head = f"[pane {r.stdout.strip()}]"
+        pid, running, title = (r.stdout.rstrip("\n").split("\t") + ["", ""])[:3]
+        if inp.get("title") is not None:
+            title = clip(" ".join(str(inp["title"]).split()), 80, 0)
+            self.tmux_run("select-pane", "-t", target, "-T", title)
+        head = f"[pane {pid} ({running}: {title})]"
         screen = lambda back: self.tmux_run("capture-pane", "-p", "-J", "-t", target, "-S", str(back)).stdout.rstrip()
-        command = str(inp.get("command") or "").strip()
-        if not command:
+        command = str(inp.get("command") or "").rstrip()
+        if not command.strip():
             return f"{head}\n{screen(-60)}", False
-        if "\n" in command:
-            return "One line (put more in a script there).", True
+        raw = inp.get("raw")
+        raw = (running not in PANE_SHELLS) if raw is None else bool(raw)
+        if "\n" in command and not raw:
+            return "One line at a shell (put more in a script there), or raw: true to type the lines as they are.", True
         held = self.announce_check(command, inp.get("announced"))
         if held:
             return held
+        if raw:                                              # (as given: a last newline is one more Enter)
+            return self.pane_raw(target, head, str(inp["command"]), inp, screen)
+        command = command.strip()
         nonce = secrets.token_hex(4)
         self.tmux_run("send-keys", "-t", target, "-l", f"{command}; printf '\\n__HOBKIN_%s_%s__ %s\\n' DONE {nonce} \"$?\"")
         self.tmux_run("send-keys", "-t", target, "Enter")
@@ -7535,10 +7598,61 @@ class Agent:
             code = int(m.group(1))
             out = out[:m.start()].rstrip("\n")
             return f"{head}\n{clip(out, keep // 2, keep // 2)}\n[exit code {code}]", code != 0
+        return self.pane_waiting(head, out, inp), False
+
+    def pane_raw(self, target: str, head: str, command: str, inp: dict, screen) -> ToolResult:
+        """Raw typing into a pane: each line typed and entered as given (no marker: SQL or a REPL would choke on
+        it), then what's new on the screen once nothing's changed for `quiet` seconds or `until` matches its last
+        line. New is what follows the pane's history as it was before, from its last line, the prompt typed after (or,
+        if that scrolled away, what follows the typed first line's last echo)."""
+        try:
+            until = re.compile(inp["until"], re.M) if inp.get("until") else None
+        except re.error as e:
+            return f"until isn't a regex: {e}", True
+        quiet = max(0.3, float(inp.get("quiet") or 2))
+        before = screen("-")
+        for line in command.split("\n"):
+            if line:
+                self.tmux_run("send-keys", "-t", target, "-l", line)
+            self.tmux_run("send-keys", "-t", target, "Enter")
+        self.log("pane", f"{target}> {command}")
+        self.timeline(f"pane {target} (raw): {clip(command, 300, 0)}")
+        first = command.split("\n")[0].strip()
+
+        def new(text: str) -> str:
+            base = before[:before.rfind("\n") + 1]             # (from the prompt's line: "SQL> select ...")
+            if text.startswith(base):
+                return text[len(base):]
+            at = text.rfind(first) if first else -1
+            return text[text.find("\n", at) + 1:] if at >= 0 and "\n" in text[at:] else text[-4000:]
+        end, text, last, still = time.time() + float(inp.get("timeout") or 120), before, None, time.time()
+        self.busy(f"typing `{clip(first, 60, 0)}` in pane {target}")
+        try:
+            while True:
+                self.poll_input(0.3)
+                text = screen("-")
+                if text != last:
+                    last, still = text, time.time()
+                out = new(text)
+                tail = out.rstrip().splitlines()[-1] if out.strip() else ""
+                if until and (until.search(tail) or until.search(tail + " ")):   # (tmux trims a prompt's last space)
+                    break
+                if not until and time.time() - still >= quiet:
+                    break
+                if time.time() >= end or self.stop or self.interrupt:
+                    return self.pane_waiting(head, out, inp), False
+        finally:
+            self.busy(None)
+        keep = int(self.cfg["output_limit"])
+        return f"{head}\n{clip(out.rstrip(), keep // 2, keep // 2)}", False
+
+    def pane_waiting(self, head: str, out: str, inp: dict) -> str:
+        """A pane command that hasn't finished in its time: the screen so far, and how to look again."""
+        keep = int(self.cfg["output_limit"])
         last = out.rstrip().splitlines()[-1] if out.strip() else ""
         ask = " It's asking for a secret: ask your person to type it in the pane." if ASKS_SECRET.search(last) else ""
         return (f"{head}\n{clip(out, keep // 2, keep // 2)}\n[still running after {span_text(float(inp.get('timeout') or 120))}."
-                f"{ask} Call pane with no command to look again.]"), False
+                f"{ask} Call pane with no command to look again.]")
 
     def alert(self, text: str) -> None:
         """Run alert_command with the news in $HOBKIN_ALERT: for what the agent can't say itself."""
@@ -8160,7 +8274,8 @@ def show_banner(name: str, color: bool, seconds: float = 0.35):
 # --- chat: the view of the out log, colour, /copy, and the terminal (hearthside if installed, else plain lines)
 # Out-log entries that are tool calls (chat hides them below its "tools" level): bash's command and result, every
 # other tool by name, finished jobs, reminders. Everything else is talk: shown in full (but compaction's note).
-TOOL_WHO = ({"$", "=", "job", "reminder", "hold", "notify"} | {t["name"] for t in TOOLS}) - {"goal"}   # a goal is thinking: shown
+TOOL_WHO = ({"$", "=", "job", "reminder"} | {t["name"] for t in TOOLS + [HOLD_TOOL, NOTIFY_TOOL, FIELD_LORE_TOOL, PANE_TOOL, MCP_TOOL]}
+            ) - {"goal"}   # a goal is thinking: shown
 # Housekeeping (chat hides it until you ask): hobkin's own chores ("tidy": the field lore and its librarian,
 # compaction, idle prompts, receipts), and what the agent says while it does its after-report chores ("aside")
 QUIET_WHO = {"tidy", "aside"}
@@ -8538,7 +8653,7 @@ def chat_terminal(agent_id, d, fifo, recent, new_lines, color=False, view=None, 
     def earlier(n):
         """The n-th conversation before this one (1: the one just before), from the archive compaction keeps, as
         (when it was put away, its lines as chat shows them); None when there are no more."""
-        logs = sorted((f for f in os.listdir(os.path.join(d, "archive")) if f.startswith("out-") and f.endswith(".log")),
+        logs = sorted((f for f in os.listdir(os.path.join(d, "archive")) if f.startswith("out-") and f.endswith((".log", ".log.gz"))),
                       reverse=True) if os.path.isdir(os.path.join(d, "archive")) else []
         if n > len(logs):
             return None
@@ -8546,7 +8661,13 @@ def chat_terminal(agent_id, d, fifo, recent, new_lines, color=False, view=None, 
         m = re.match(r"out-(\d{8})-(\d{6})", name)
         label = ("set aside " + datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").strftime("%a %-d %b %H:%M")
                  ) if m else name
-        lines = chat_view(read(os.path.join(d, "archive", name)).splitlines(), "\0", view["level"], {}, color, agent_id,
+        f = os.path.join(d, "archive", name)
+        if name.endswith(".gz"):
+            with gzip.open(f, "rt", encoding="utf-8", errors="replace") as z:
+                text = z.read()
+        else:
+            text = read(f)
+        lines = chat_view(text.splitlines(), "\0", view["level"], {}, color, agent_id,
                           (operator_label(load_config(d)), chat_rule(color)))
         return label, lines
 

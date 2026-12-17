@@ -8,7 +8,7 @@ Each block of checks is a section (a function below, marked @section). A section
 (fake_apis(), done for it unless apis=False), the fake web server (fake_web()), its own home. Where one carries on
 from another's agent (the s1 setup and its lore, say), it names that section in needs=, and --only runs that first.
 """
-import argparse, inspect, json, os, types, re, select, urllib.request, subprocess, sys, time, shutil, signal, tempfile
+import argparse, gzip, inspect, json, os, types, re, select, urllib.request, subprocess, sys, time, shutil, signal, tempfile
 # Run from inside an agent (a hobkin or claudekin shell), these would leak in: the test agents would think they're it
 for _k in [k for k in os.environ if k.startswith(("HOBKIN_", "CLAUDEKIN_"))]:
     del os.environ[_k]
@@ -53,8 +53,11 @@ def wait_for(d, needle, t=15, file="out"):
         if os.path.exists(os.path.join(d, file)) and needle in open(os.path.join(d, file)).read(): return True
         time.sleep(0.1)
     raise AssertionError(f"timeout waiting for {needle!r} in {file}:\n" + open(os.path.join(d, "out")).read()[-1500:])
-def read_or_empty(path):
-    return open(path).read() if os.path.exists(path) else ""
+def read_or_empty(path):                                   # (older archives are gzipped)
+    if not os.path.exists(path): return ""
+    if path.endswith(".gz"):
+        with gzip.open(path, "rt") as f: return f.read()
+    return open(path).read()
 def ctx(d): return [json.loads(l) for l in open(d + "/context.jsonl")]
 def last_results(d):
     """The last user message that carries tool results (the wrap-up check may follow it)."""
@@ -361,9 +364,9 @@ def sec_compaction():
         check(f"[{api}] compacted", "compacted; note" in out and os.listdir(d + "/archive"), out[-800:])
         arch = [n for n in os.listdir(d + "/archive") if n.startswith("context-")]
         check(f"[{api}] the archive holds the conversation, not the system prompt", arch and all(
-            json.loads(l)["role"] != "system" for n in arch for l in open(f"{d}/archive/{n}")), arch)
+            json.loads(l)["role"] != "system" for n in arch for l in read_or_empty(f"{d}/archive/{n}").splitlines()), arch)
         check(f"[{api}] out starts afresh at compaction, the old log archived", "up:" not in out
-              and any(n.startswith("out-") and "up:" in open(f"{d}/archive/{n}").read() for n in os.listdir(d + "/archive")), out[:300])
+              and any(n.startswith("out-") and "up:" in read_or_empty(f"{d}/archive/{n}") for n in os.listdir(d + "/archive")), out[:300])
         check(f"[{api}] context size known ({st.get('context_source')})", st.get("context_tokens") == 12000, st)
         check(f"[{api}] handoff note points at the archive", "Your whole earlier conversation is saved in" in open(d + "/context.jsonl").read())
         def survived():                    # (a request that came in mid-compaction waits its turn: give it one)
@@ -380,12 +383,12 @@ def sec_compaction():
             time.sleep(0.2)
         say(d, "still there?")
         for _ in range(100):                   # (an idle compaction right after may archive the message and the answer)
-            logs = "".join(open(f"{d}/archive/{n}").read() for n in sorted(os.listdir(d + "/archive")) if n.startswith("out-"))
+            logs = "".join(read_or_empty(f"{d}/archive/{n}") for n in sorted(os.listdir(d + "/archive")) if n.startswith("out-"))
             tail = (logs + open(d + "/out").read()).split("operator> still there?")
             if len(tail) > 1 and "agent> echo:" in tail[-1]: break
             time.sleep(0.2)
         tail = tail[-1] if len(tail) > 1 else ""
-        seen = "".join(open(f"{d}/archive/{n}").read() for n in os.listdir(d + "/archive") if n.startswith("context-")) + open(d + "/context.jsonl").read()
+        seen = "".join(read_or_empty(f"{d}/archive/{n}") for n in os.listdir(d + "/archive") if n.startswith("context-")) + open(d + "/context.jsonl").read()
         check(f"[{api}] answers after compaction, with the message in its context", "agent> echo:" in tail and "still there?" in seen, tail[-300:])
         p.send_signal(signal.SIGTERM); p.wait(10)
 
@@ -430,7 +433,7 @@ def sec_context_budget():
         time.sleep(0.1)
     say(d, 'multi-call: [["bash", {"command": "seq 1 9000"}], ["goal", {"done": [1]}]]')
     wait_for(d, "compacted; note", 20)
-    why = "".join(open(f"{d}/archive/{n}").read() for n in os.listdir(d + "/archive") if n.startswith("out-"))
+    why = "".join(read_or_empty(f"{d}/archive/{n}") for n in os.listdir(d + "/archive") if n.startswith("out-"))
     first = ctx(d)[1]["content"][0]["text"]
     check("[context] the window is capped by context_budget (the model says 100000)", base.get("context_tokens") == 100000)
     check("[context] a ticked goal step past half the budget: compacted there, not mid-step",
@@ -476,7 +479,7 @@ def sec_context_idle():
     p, aid, d = start(h)
     say(d, "run: seq 1 7000")              # past half the budget, but not nearly full (that compacts mid-task)
     wait_for(d, "compacted; note", 20)
-    why = "".join(open(f"{d}/archive/{n}").read() for n in os.listdir(d + "/archive") if n.startswith("out-"))
+    why = "".join(read_or_empty(f"{d}/archive/{n}") for n in os.listdir(d + "/archive") if n.startswith("out-"))
     for _ in range(50):
         if json.load(open(d + "/state.json")).get("status") == "idle": break
         time.sleep(0.1)
@@ -1020,10 +1023,12 @@ def sec_long_life():
     old = time.time() - 40 * 86400
     for n in ("context-20200101-000000.jsonl", "out-20200101-000000.log", "context-20200102-000000.jsonl"):
         open(f"{d}/archive/{n}", "w").write("{}\n"); os.utime(f"{d}/archive/{n}", (old, old))
+    open(f"{d}/archive/context-20200101-120000.jsonl", "w").write('{"recent": 1}\n')    # not old, not the newest
     open(d + "/jobs/1/exit", "w").write("0\n"); os.utime(d + "/jobs/1/exit", (old, old))
     p, aid, d = start(h, "longlived")
-    check("[prune] old archives and job folders go; the newest archive stays",
-          sorted(os.listdir(d + "/archive")) == ["context-20200102-000000.jsonl", "out-20200101-000000.log"]
+    check("[prune] old archives and job folders go; the newest archive stays as it is, the others are gzipped",
+          sorted(os.listdir(d + "/archive")) == ["context-20200101-120000.jsonl.gz", "context-20200102-000000.jsonl", "out-20200101-000000.log"]
+          and read_or_empty(d + "/archive/context-20200101-120000.jsonl.gz") == '{"recent": 1}\n'
           and not os.path.exists(d + "/jobs/1"), os.listdir(d + "/archive"))
     out = open(d + "/out").read()
     check("[config] an unknown fallback model is warned about", "fallback_models has 'nope'" in out, out[:600])
@@ -2731,8 +2736,41 @@ def sec_buckets():
               ok and "hi-42" in seg and "No such file" in seg and "__HOBKIN_DONE" not in seg.split("[exit code")[0], seg[:300])
         say(d, 'call: pane {"target": "%9999", "command": "true"}')
         check("[pane] a pane that isn't there is refused at once", until(lambda: "No pane '%9999'" in ctxt(d), 15))
+        # a program that isn't a shell (here python's REPL; sqlplus in life) gets what's sent typed as it is, no end
+        # marker, lines and all, done when its prompt comes back; and a pane can be named
+        subprocess.run(["tmux", "send-keys", "-t", pane, "python3 -q", "Enter"]); time.sleep(1.5)
+        say(d, 'call: pane {"target": "%s", "command": "for i in range(2):\\n    print(6*7+i)\\n", "until": ">>> $", "title": "the repl"}' % pane)
+        ok = until(lambda: "the repl)]" in ctxt(d), 30)
+        seg = ctxt(d)[ctxt(d).rfind("[pane " + pane):]
+        check("[pane] in a REPL it's typed raw (no marker), lines and all, done at its prompt, and the pane takes a title",
+              ok and "42" in seg and "43" in seg and "__HOBKIN" not in seg and "(python3: the repl)" in seg, seg[:300])
+        say(d, 'call: pane {"target": "%s", "command": "print(1+1)"}' % pane)
+        after = lambda: ctxt(d)[ctxt(d).rfind('"command": "print(1+1)"'):]
+        ok = until(lambda: '"command": "print(1+1)"' in ctxt(d) and "(python3: the repl)]" in after(), 30)
+        seg = after()[after().find("[pane " + pane):]
+        check("[pane] raw by itself in a pane not at a shell, done when it's quiet", ok and "2" in seg and "__HOBKIN" not in seg, seg[:300])
+        view = "\n".join(hb.chat_view(read_or_empty(os.path.join(d, "out")).splitlines(), "\0", 0, {}))
+        typed = f"pane> {pane}> print(1+1)"                    # (the operator's message, quoting it, is talk)
+        check("[pane] chat leaves pane calls out until you ask for tools", typed not in view
+              and typed in "\n".join(hb.chat_view(read_or_empty(os.path.join(d, "out")).splitlines(), "\0", 2, {})), "\n".join(hb.chat_view(read_or_empty(os.path.join(d, "out")).splitlines(), "\0", 3, {}))[-900:])
         p.send_signal(signal.SIGTERM); p.wait(10)
         subprocess.run(["tmux", "kill-session", "-t", "hobkin-test-pane"])
+
+
+@section("aliases")
+def sec_aliases():
+    # config's aliases: python3 is whichever python it names, for the agent's commands, without it remembering
+    mock(48762, 100000)
+    other = next((v for v in ("python3.9", "python3.12", "python3.14", "python3.11") if shutil.which(v)
+                  and os.path.realpath(shutil.which(v)) != os.path.realpath(shutil.which("python3"))), None)
+    if not other:
+        print("SKIP [aliases] no second python here"); return
+    p, a, d = start(free_home("aliases", extra={"aliases": {"python3": other, "hi": "echo hello there"}}))
+    say(d, "run: python3 -c 'import sys; print(\"ver\", sys.executable)'; hi again")
+    check("[aliases] an alias in config runs in its place (python3 is the python it names), with its own words first",
+          until(lambda: "ver " in ctxt(d) and "hello there again" in ctxt(d), 30) and other in ctxt(d).split("ver ")[-1][:200],
+          ctxt(d)[-400:])
+    p.send_signal(signal.SIGTERM); p.wait(10)
 
 
 @section("friction")
