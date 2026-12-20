@@ -7,6 +7,7 @@ LIST_CTX = sys.argv[3] != "nolist" if len(sys.argv) > 3 else True
 import os
 HICCUPS = {}
 EMPTY = {}                  # "empty-reply" in a message: the first two answers to it are empty
+SUMMARY_DONE = set()        # the late long-summary answer belongs to one wrap-up, not every later turn
 RATE = {"until": 0.0, "mode": None, "count": 0, "seen": set()}
 LOG = open(os.environ.get("FAKE_API_LOG", "fake_api.log"), "a")
 def flat(content):
@@ -148,7 +149,9 @@ class H(BaseHTTPRequestHandler):
                        if b["type"] == "tool_use" and str(b["input"].get("command", "")).startswith("echo chain-"))
             if m and done < int(m.group(1)) and "wrap-up check" not in last_text(last):
                 kind, val = "tool", ("bash", {"command": f"echo chain-{done + 1}"})
-            if "long-summary" in everything and "[hobkin: wrap-up check!" in last_text(last):   # its summary, given late
+            if "long-summary" in everything and "[hobkin: wrap-up check!" in last_text(last) \
+                    and self.path not in SUMMARY_DONE:       # its summary, given late, exactly once
+                SUMMARY_DONE.add(self.path)
                 kind, val = "text", "Here's what I did:\n\n- read the files\n- fixed the bug\n\nAll tests pass now, and the change is pushed."
             if kind == "multi":
                 content = [{"type": "text", "text": "**What would:** these."}] + [

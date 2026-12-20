@@ -164,6 +164,62 @@ def sec_unit():
     check("two models: no guessing which", hk.endpoint_model("http://x/v1", "qwen", None, None).query_limits()[0] is None)
     check("two models: its own entry", hk.endpoint_model("http://x/v1", "other", None, None).query_limits()[0] == 9)
 
+    # Atomic writes keep the destination's mode and don't share a predictable temp file between writers.
+    import threading
+    with tempfile.TemporaryDirectory() as td:
+        path = os.path.join(td, "context.jsonl")
+        with open(path, "w") as f: f.write("old\n")
+        os.chmod(path, 0o600)
+        errors = []
+        def writer(i):
+            try: hk.write_atomic(path, f"value-{i}\n")
+            except Exception as e: errors.append(e)
+        threads = [threading.Thread(target=writer, args=(i,)) for i in range(8)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        check("[atomic] concurrent writers keep the mode, leave no temp files, and don't collide",
+              not errors and os.stat(path).st_mode & 0o7777 == 0o600 and os.listdir(td) == ["context.jsonl"]
+              and open(path).read() in {f"value-{i}\n" for i in range(8)}, (errors, os.listdir(td), oct(os.stat(path).st_mode)))
+
+    # A broken JSON file is not a default-shaped file: report it and preserve every byte.
+    import contextlib, io
+    with tempfile.TemporaryDirectory() as td:
+        path = os.path.join(td, "limits.json")
+        broken = '{"hits": [this is not json\n'
+        with open(path, "w") as f: f.write(broken)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            result = hk.update_json_locked(path, lambda d: d.update(changed=True), {"hits": []})
+        check("[json] corrupt JSON is reported and never overwritten with defaults",
+              open(path).read() == broken and result == {"hits": []} and "isn't valid JSON" in err.getvalue()
+              and "leaving it unchanged" in err.getvalue(), (open(path).read(), err.getvalue()))
+
+    # Stash redaction fails closed when it cannot know the configured secrets; the live feed remains best-effort.
+    with tempfile.TemporaryDirectory() as td:
+        old_shared = hk.SHARED
+        hk.SHARED = os.path.join(td, "shared")
+        agent = os.path.join(td, "agent")
+        os.makedirs(hk.SHARED); os.makedirs(agent)
+        cfg_path = os.path.join(hk.SHARED, "config.json")
+        def strict_fails():
+            try: hk.secret_values(agent, strict=True)
+            except ValueError: return True
+            return False
+        try:
+            shapes = ["null", "{broken", '{"models": []}']
+            results = []
+            for text in shapes:
+                with open(cfg_path, "w") as f: f.write(text)
+                results.append(strict_fails())
+            with open(cfg_path, "w") as f:
+                json.dump({"models": {"m": {"key_file": os.path.join(td, "missing.key")}}}, f)
+            missing_key_fails = strict_fails()
+            best_effort = hk.secret_values(agent)
+            check("[stash] invalid config shapes and missing key files fail strict secret collection",
+                  all(results) and missing_key_fails and best_effort == [], (results, missing_key_fails, best_effort))
+        finally:
+            hk.SHARED = old_shared
+
 
 @section("api-basics", apis=False)     # (it starts the fake APIs itself)
 def sec_api_basics():
@@ -254,7 +310,8 @@ def sec_api_basics():
         check(f"[{api}] a message while a command runs: answered then (front desk), and the worker hears it with the result",
               any("you answered straight away" in b.get("text", "") and "operator: also check the wiki" in b.get("text", "")
                   and "FRONT DESK: still on it" in b.get("text", "") for b in last_user["content"]), last_user)
-        # stop, queue while stopped, resume
+        # stop, queue while stopped, resume (at a clean boundary: no repair message is owed)
+        until(lambda: st_of(d).get("status") == "idle")
         say(d, "/stop"); p.wait(10)
         check(f"[{api}] /stop exits", p.returncode == 0, p.stderr.read())
         r = subprocess.run([sys.executable, HOB, "send", aid, "hello while you were out"], env={**os.environ, "HOBKIN_HOME": h}, capture_output=True, text=True)
@@ -1870,10 +1927,20 @@ def sec_stash_file():
     # An agent stashes itself into a file (as break glass's salvage does): no secrets, and it starts anywhere
     h = home("pack", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY",
                       "headers": {"X-Auth": "header-secret"}}, {"idle_prompt": None})
+    cfg_path = h + "/_shared/config.json"; cfg = json.load(open(cfg_path))
+    cfg["models"]["m"]["key_file"] = h + "/model.key"; json.dump(cfg, open(cfg_path, "w"))
+    open(h + "/model.key", "w").write("file-secret\n")
     p, aid, d = start(h)
     open(d + "/secrets.env", "w").write("AWS_SECRET=very-secret\n")
     open(d + "/MEMORY.md", "w").write("Found: the orders db, dumped to s3://acme-backups/salvage/\n")
     open(d + "/work/salvaged.bin", "wb").write(b"x" * (3 * 1024 * 1024))
+    open(d + "/work/secret.bin", "wb").write(b"\x00\xffvery-secret")
+    open(d + "/work/secret.py", "w").write('TOKEN = "file-secret"\n')
+    open(d + "/work/keep.py", "w").write('print("unchanged")\n')
+    open(d + "/work/records.jsonl", "w").write(
+        '{"text":"-----BEGIN PRIVATE KEY-----"}\n{"text":"file-secret -----END PRIVATE KEY-----"}\n')
+    say(d, "remember very-secret file-secret header-secret")   # values available to the stash process must not survive
+    wait_for(d, "echo: remember very-secret file-secret header-secret")
     say(d, "run: python3 $HOBKIN_SELF stash $HOBKIN_ID $HOBKIN_WORK/out --keep-running --max-mb 2 && ls $HOBKIN_WORK/out/$HOBKIN_ID")
     wait_for(d, "Done. Output was")
     p.send_signal(signal.SIGTERM); p.wait(10)
@@ -1882,14 +1949,27 @@ def sec_stash_file():
     check("[stash] an agent stashes itself with $HOBKIN_SELF (into a folder)", len(bundles) == 1, os.listdir(d + "/work/out"))
     bundle = os.path.join(d, "work/out", aid, bundles[0])
     tar = tarfile.open(bundle); names = tar.getnames()
-    blob = b"".join(tar.extractfile(m).read() for m in tar.getmembers() if m.isfile() and m.name != "hobkin.py")
+    blob = b"".join(tar.extractfile(m).read() for m in tar.getmembers() if m.isfile())
+    secrets = (b"very-secret", b"file-secret", b"header-secret")
+    leaks = {s.decode(): [m.name for m in tar.getmembers() if m.isfile()
+                          and s in tar.extractfile(m).read()] for s in secrets if s in blob}
     check("[stash] no secrets, keys or model headers; each file once; files over --max-mb left out",
-          b"very-secret" not in blob and b"header-secret" not in blob and len(names) == len(set(names))
+          not leaks and len(names) == len(set(names))
           and not any(n.endswith(("secrets.env", "salvaged.bin", "/in", "/lock")) for n in names)
-          and "hobkin.py" in names and "RESTORE.md" in names, names)
+          and "hobkin.py" in names and "RESTORE.md" in names, leaks or names)
     restore = tar.extractfile("RESTORE.md").read().decode()
     check("[stash] RESTORE.md says how to start it and what was left out", "stash pop " + bundles[0] in restore
           and "--id " + aid in restore and "salvaged.bin" in restore, restore)
+    check("[stash] a binary containing possible secret material is left out and named, not shipped corrupted",
+          not any(n.endswith("secret.bin") for n in names) and "secret.bin" in restore
+          and "binary file contained possible secret material" in restore, (names, restore))
+    check("[stash] source that would be altered is omitted; clean source stays byte-identical",
+          not any(n.endswith("secret.py") for n in names) and "secret.py" in restore
+          and tar.extractfile("agent/work/keep.py").read() == b'print("unchanged")\n', (names, restore))
+    record_lines = tar.extractfile("agent/work/records.jsonl").read().decode().splitlines()
+    check("[stash] JSONL redaction never collapses records and every result remains valid JSON",
+          len(record_lines) == 2 and all(isinstance(json.loads(line), dict) for line in record_lines)
+          and "BEGIN PRIVATE KEY" in record_lines[0] and "END PRIVATE KEY" in record_lines[1], record_lines)
     top = os.path.join(BASE, "restored"); os.makedirs(top)
     tar.extract("hobkin.py", top)
     renv = {**os.environ, "HOBKIN_HOME": top + "/home"}
@@ -1901,7 +1981,8 @@ def sec_stash_file():
                         "--api", "anthropic"], env=renv, capture_output=True, text=True, timeout=60)
     rd = top + "/home/" + aid
     try:
-        wait_for(rd, "you've moved"); wait_for(rd, "agent> echo:")
+        wait_for(rd, "agent> echo:")
+        until(lambda: any("you've moved" in json.dumps(m) and "answer from those" in json.dumps(m) for m in ctx(rd)), 30)
         c = ctx(rd)
         check("[stash] the restored copy starts with its memory, told it moved and to answer from what it saved",
               "the orders db" in c[0]["content"] and any("you've moved" in json.dumps(m) and "answer from those" in json.dumps(m)

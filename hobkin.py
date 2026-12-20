@@ -1444,15 +1444,73 @@ REDACT = [(re.compile(p, re.S), r) for p, r in (
      r"(?![\w/+=])", "<redacted blob>"))]
 
 
-def secret_values(agent_dir: str) -> list[str]:
+def secret_values(agent_dir: str, strict: bool = False) -> list[str]:
     """The values of the secrets an agent holds (secrets.env, shared and its own, and the model keys): masked in
-    anything hobkin sends out. Longest first, so one inside another goes whole."""
+    anything hobkin sends out. Longest first, so one inside another goes whole. Strict mode refuses an incomplete
+    inventory (for stashes); the live feed keeps its best-effort values rather than dying on a broken config."""
     vals = list(load_env_file(os.path.join(SHARED, "secrets.env")).values()) + \
         list(load_env_file(os.path.join(agent_dir, "secrets.env")).values())
     keys = os.path.join(SHARED, "keys")
     for n in (os.listdir(keys) if os.path.isdir(keys) else []):
         vals.append(read(os.path.join(keys, n)).strip())
-    return sorted({v for v in vals if len(v) >= 6}, key=len, reverse=True)
+
+    def problem(path, why):
+        if strict:
+            raise ValueError(f"hobkin: can't collect a complete secret inventory from {path}: {why}")
+
+    models, configured = {}, False
+    for path in (os.path.join(SHARED, "config.json"), os.path.join(agent_dir, "config.json")):
+        if not os.path.exists(path):
+            continue
+        configured = True
+        try:
+            with open(path, encoding="utf-8") as f:
+                cfg = json.load(f)
+            if not isinstance(cfg, dict):
+                raise ValueError("top level must be a JSON object")
+            entries = cfg.get("models", {})
+            if entries is None:
+                entries = {}
+            if not isinstance(entries, dict):
+                raise ValueError("'models' must be a JSON object")
+        except (OSError, ValueError, TypeError) as e:
+            problem(path, e)
+            continue
+        for name, model in entries.items():
+            if not isinstance(model, dict):
+                problem(path, f"model {name!r} isn't an object")
+                continue
+            models[name] = merged(models.get(name, {}), model) if isinstance(models.get(name), dict) else model
+    if not configured:
+        models = DEFAULT_CONFIG["models"]
+    env_file = load_env_file(os.path.expanduser("~/.config/hobkin/env"))
+    for name, model in models.items():
+        if not isinstance(model, dict):
+            continue
+        key_file = model.get("key_file")
+        if key_file is not None and not isinstance(key_file, str):
+            problem(f"model {name!r}", "key_file isn't a string")
+            key_file = None
+        if key_file:
+            try:
+                with open(os.path.expanduser(key_file), encoding="utf-8") as f:
+                    vals.append(f.read().strip())
+            except (OSError, TypeError, ValueError) as e:
+                problem(f"model {name!r}", f"can't read key_file {key_file!r}: {e}")
+        key_env = model.get("key_env")
+        if key_env is not None and not isinstance(key_env, str):
+            problem(f"model {name!r}", "key_env isn't a string")
+            key_env = None
+        if key_env:
+            vals.extend((os.environ.get(key_env, ""), env_file.get(key_env, "")))
+        headers = model.get("headers", {})
+        if headers is None:
+            headers = {}
+        if not isinstance(headers, dict):
+            problem(f"model {name!r}", "headers isn't an object")
+            continue
+        vals.extend(str(v) for v in headers.values())
+    return sorted({str(v) for v in vals if len(str(v)) >= 6}, key=len, reverse=True)
 
 
 def redact_secrets(text: str, values: list[str]) -> str:
@@ -1618,10 +1676,36 @@ def write_json(path, data):
 
 
 def write_atomic(path, text):
-    tmp = f"{path}.tmp{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.replace(tmp, path)
+    """Replace a file atomically with a unique temp name, preserving mode bits on a same-owner local filesystem.
+    ACLs and xattrs are not copied; callers keep their own locks for read-modify-write transactions."""
+    path = os.path.abspath(path)
+    directory, base = os.path.dirname(path), os.path.basename(path)
+    try:
+        mode, existed = os.stat(path).st_mode & 0o7777, True
+    except FileNotFoundError:
+        mode, existed = 0o666, False                 # os.open applies the caller's umask, as open() did
+    tmp = os.path.join(directory, f".{base}.{os.getpid()}.{secrets.token_hex(8)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        f = os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        os.unlink(tmp)
+        raise
+    try:
+        with f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if existed:
+            os.chmod(tmp, mode)                       # os.open's umask must not strip an existing file's mode
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def merged(base, over):
@@ -2747,10 +2831,16 @@ LIVE_FRESH = 15 * 60     # the API's numbers count for this long; after that, th
 
 def update_json_locked(path: str, change, default):
     """Read the JSON at `path` (or `default`), apply `change` to it (it changes it in place), write it back, all under
-    a lock, so hobkins sharing the file don't lose each other's writes. Returns the new value."""
+    a lock, so hobkins sharing the file don't lose each other's writes. Returns the new value. Broken JSON is reported
+    and left untouched: a transient read/parse failure must never turn into a silent reset of the file."""
     with open(path + ".lock", "a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
-        data = read_json(path, default)
+        try:
+            data = json.loads(read(path) or "null")
+        except json.JSONDecodeError as e:
+            print(f"hobkin: {path} isn't valid JSON ({e}); leaving it unchanged", file=sys.stderr)
+            return default
+        data = default if data is None else data
         change(data)
         write_json(path, data)
         return data
@@ -9323,7 +9413,11 @@ MOVED = ("[from hobkin: you've moved: stashed on {old} {when} and popped here, o
 RESTORE_MD = """# {aid}, stashed {stamp} on {host}
 
 This is hobkin agent {aid}: the program itself (hobkin.py), its instructions, memory, conversation, archive,
-workspace and the field lore, without secrets or API keys. To carry on with it on any machine:
+workspace and the field lore. Keys, secrets.env and model headers are left out; text is redacted for the secret values
+and patterns known to this command, with JSON/JSONL handled structurally. Recognized source and binary-looking files
+that match are left out; unmatched binaries are copied unchanged. hobkin.py is copied unchanged from this machine
+after a configured-secret scan; trust its source. Review before sharing, especially for values held only in another process's environment.
+To carry on with it anywhere:
 
     tar xzf {name} hobkin.py
     python3 hobkin.py stash pop {name} --no-start
@@ -9425,10 +9519,19 @@ def stop_agent(aid: str, timeout: float = 120) -> None:
 
 def pack_stash(aid: str, out: str, max_bytes: int = STASH_BIG) -> list[str]:
     """The agent (its folder, the shared folder, a consistent copy of the field lore) and hobkin.py itself, as a
-    .tar.gz at `out` that starts again anywhere (RESTORE.md inside says how). No secrets: no keys, secrets.env or
-    model headers. Returns what was left out."""
+    .tar.gz at `out` that starts again anywhere (RESTORE.md inside says how). Keys, secrets.env and model headers are
+    left out; the agent's text files (including transcripts) are redacted for values and patterns known to this command,
+    with JSON and JSONL handled structurally. Recognized source, structured or binary-looking files that would have to
+    be altered are left out and named in RESTORE.md; unmatched binaries are copied unchanged and RESTORE.md says to
+    review before sharing.
+    The program file is copied unchanged from the trusted local source after a configured-secret scan. Returns what was
+    left out."""
     d = os.path.join(HOME, aid)
     left = ["keys, secrets.env and model headers (supply them on the new machine)"]
+    values = secret_values(d, strict=True)
+    text_values = sorted(set(values + [json.dumps(v, ensure_ascii=ascii_)[1:-1] for v in values
+                                       for ascii_ in (True, False)]), key=len, reverse=True)
+    byte_redact = [(re.compile(rx.pattern.encode("utf-8"), re.S), rep.encode("utf-8")) for rx, rep in REDACT]
 
     def clean_cfg(path):
         cfg = read_json(path, {}, exit_if_broken=True)
@@ -9437,11 +9540,111 @@ def pack_stash(aid: str, out: str, max_bytes: int = STASH_BIG) -> list[str]:
                 m.pop("headers", None)
         return cfg
 
+    source_exts = (".py", ".pyw", ".sh", ".bash", ".js", ".ts", ".jsx", ".tsx", ".pl", ".rb", ".php",
+                   ".java", ".c", ".h", ".cc", ".cpp", ".go", ".rs", ".swift", ".kt", ".lua")
+
+    def redact_obj(value):
+        if isinstance(value, str):
+            return redact_secrets(value, text_values)
+        if isinstance(value, list):
+            return [redact_obj(v) for v in value]
+        if isinstance(value, dict):
+            out = {}
+            for k, v in value.items():
+                clean_key = redact_secrets(k, text_values)
+                if clean_key in out:
+                    raise ValueError("duplicate key after redaction")
+                out[clean_key] = redact_obj(v)
+            return out
+        return value
+
+    def clean_jsonl(text):
+        out = []
+        for line in text.splitlines(keepends=True):
+            body = line.rstrip("\r\n")
+            ending = line[len(body):]
+            if not body.strip():
+                out.append(line)
+                continue
+            try:
+                value = json.loads(body)
+            except ValueError:
+                out.append(redact_secrets(body, text_values) + ending)   # never redact across JSONL records
+                continue
+            try:
+                out.append(json.dumps(redact_obj(value), ensure_ascii=False) + ending)
+            except (TypeError, ValueError):
+                return None
+        return "".join(out)
+
+    def clean_text(arc, text):
+        if arc.endswith(".jsonl"):
+            return clean_jsonl(text)
+        if arc.endswith(".json"):
+            try:
+                value = json.loads(text)
+            except ValueError:
+                clean = redact_secrets(text, text_values)
+                return clean if clean == text else None       # don't rewrite broken structured data
+            try:
+                return json.dumps(redact_obj(value), ensure_ascii=False, indent=2) + "\n"
+            except (TypeError, ValueError):
+                return None
+        clean = redact_secrets(text, text_values)
+        if clean != text and (arc.lower().endswith(source_exts) or text.startswith("#!")):
+            return None                                       # never ship altered executable/source code
+        return clean
+
+    def cleaned(data: bytes, arc: str) -> tuple[bytes | None, str | None]:
+        """Clean bytes and an omission reason; structured text is handled record-by-record/object-by-object."""
+        text = None
+        if b"\0" not in data:
+            try:
+                candidate = data.decode("utf-8")
+                if not any(ord(c) < 32 and c not in "\t\n\r" for c in candidate):
+                    text = candidate
+            except UnicodeDecodeError:
+                pass
+        if text is not None:
+            clean = clean_text(arc, text)
+            return (clean.encode("utf-8"), None) if clean is not None else \
+                (None, "source or structured file contained possible secret material")
+        out = data
+        for value in text_values:
+            out = out.replace(value.encode("utf-8"), b"<secret>")
+        for rx, rep in byte_redact:
+            out = rx.sub(rep, out)
+        return (out, None) if out == data else (None, "binary file contained possible secret material")
+
     def add_text(tar, arc, text):
-        data = text.encode()
+        clean = clean_text(arc, text)
+        if clean is None:
+            raise ValueError(f"hobkin: refusing to archive altered structured data in {arc}")
+        data = clean.encode("utf-8")
         info = tarfile.TarInfo(arc)
         info.size, info.mtime, info.mode = len(data), int(time.time()), 0o600
         tar.addfile(info, io.BytesIO(data))
+
+    def add_file(tar, full, arc):
+        size = os.path.getsize(full)
+        if size > max_bytes:
+            left.append(f"{arc} ({size // 1024} KB)")
+            return
+        with open(full, "rb") as f:
+            data, reason = cleaned(f.read(), arc)
+        if reason:
+            left.append(f"{arc} ({reason})")
+            return
+        info = tar.gettarinfo(full, arc)
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+
+    def add_program(tar, full, arc):
+        with open(full, "rb") as f:
+            data = f.read()
+        if any(value.encode("utf-8") in data for value in text_values):
+            raise ValueError(f"hobkin: {full} contains a configured secret; refusing to stash it")
+        tar.add(full, arc)                                  # trusted program source: never rewrite its regexes
 
     def add_tree(tar, src, arc, replaced=()):
         for n in sorted(os.listdir(src)):
@@ -9452,10 +9655,7 @@ def pack_stash(aid: str, out: str, max_bytes: int = STASH_BIG) -> list[str]:
             if os.path.isdir(full):
                 add_tree(tar, full, a)
             elif os.path.isfile(full):
-                if os.path.getsize(full) > max_bytes:
-                    left.append(f"{a} ({os.path.getsize(full) // 1024} KB)")
-                    continue
-                tar.add(full, a, recursive=False)
+                add_file(tar, full, a)
 
     with tempfile.TemporaryDirectory() as t, tarfile.open(out, "w:gz") as tar:
         add_tree(tar, d, "agent", ("config.json", "state.json"))
@@ -9471,12 +9671,12 @@ def pack_stash(aid: str, out: str, max_bytes: int = STASH_BIG) -> list[str]:
                 add_text(tar, "shared/config.json", json.dumps(clean_cfg(os.path.join(SHARED, "config.json")), indent=2) + "\n")
         lore = open_field_lore()
         if lore and os.path.exists(FIELD_LORE):
-            tar.add(str(lore.backup(os.path.join(t, "field.lore.db"))), "field.lore.db")
+            add_file(tar, str(lore.backup(os.path.join(t, "field.lore.db"))), "field.lore.db")
         elif os.path.exists(FIELD_LORE):
             left.append("the field lore (lorewell isn't installed here to copy it safely)")
         add_text(tar, "stash.json", json.dumps({"agent": aid, "host": os.uname().nodename, "at": time.time(),
                                                 "hobkin": __version__}) + "\n")
-        tar.add(os.path.abspath(__file__), "hobkin.py")
+        add_program(tar, os.path.abspath(__file__), "hobkin.py")
         add_text(tar, "RESTORE.md", RESTORE_MD.format(aid=aid, stamp=when_text(time.time()), host=os.uname().nodename,
                                                       name=os.path.basename(out), left="; ".join(left)))
     return left
@@ -9501,7 +9701,10 @@ def stash_one(aid: str, store: StashStore, keep_running: bool = False, auto: boo
     name = time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + f"-{re.sub(r'[^A-Za-z0-9._-]+', '-', me)}.tar.gz"
     with tempfile.TemporaryDirectory() as t:
         out = os.path.join(t, name)
-        left = pack_stash(aid, out, max_bytes)
+        try:
+            left = pack_stash(aid, out, max_bytes)
+        except ValueError as e:
+            sys.exit(str(e))
         size = os.path.getsize(out)
         store.put(out, f"{aid}/{name}")
     store.write_json(f"{aid}/claim.json", {"host": "" if moving else me, "at": time.time(), "from": me, "stash": name})
