@@ -7580,13 +7580,20 @@ class Agent:
         if self.single_run >= SINGLE_RUN and self.guided() and not getattr(self, "single_sent", False):
             self.single_sent = True
             results.append({"type": "text", "text": ONE_AT_A_TIME.format(n=self.single_run)})
+        self.fold_pending(results)
+        self.messages.append({"role": "user", "content": results})
+        self.save_context()
+        self.save_state()
+
+    def fold_pending(self, results: list) -> None:
+        """Messages that came in mid-turn go in with the step's tool results. Someone's spoken, so what the agent says
+        next is an answer to them, shown in the chat, even in the after-report chores (whose words are asides)."""
+        if self.pending:
+            self.after_report = False
         for text in self.pending:
             results.append({"type": "text", "text": self.from_operator(text, busy=True)})
             self.timeline(f"told (while working), by {self.who}: " + clip(" ".join(text.split()), 400, 100))
         self.pending = []
-        self.messages.append({"role": "user", "content": results})
-        self.save_context()
-        self.save_state()
 
     # --- panes: a command run in one of its people's tmux panes
     def tmux_run(self, *args: str) -> subprocess.CompletedProcess:

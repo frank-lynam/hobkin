@@ -220,6 +220,16 @@ def sec_unit():
     check("two models: no guessing which", hk.endpoint_model("http://x/v1", "qwen", None, None).query_limits()[0] is None)
     check("two models: its own entry", hk.endpoint_model("http://x/v1", "other", None, None).query_limits()[0] == 9)
 
+    # A message mid-turn, in the after-report chores: the answer to it is talk, not a hidden aside.
+    ag = hk.Agent.__new__(hk.Agent)
+    ag.pending, ag.after_report, ag.who = ["still there?"], True, "operator"
+    ag.from_operator = lambda text, busy=False: f"[operator, while you work] {text}"
+    ag.timeline = lambda text: None
+    res = []
+    ag.fold_pending(res)
+    check("[chat] a message during the after-report chores gets an answer the chat shows",
+          ag.after_report is False and ag.pending == [] and res == [{"type": "text", "text": "[operator, while you work] still there?"}], res)
+
     import parallel_runner as pr
     remapped, mapped = pr.check_remapping()
     check("[parallel] worker port remapping covers URLs and command payloads", remapped, mapped)
