@@ -537,7 +537,8 @@ def sec_compaction():
         tail = tail[-1] if len(tail) > 1 else ""
         seen = "".join(read_or_empty(f"{d}/archive/{n}") for n in os.listdir(d + "/archive") if n.startswith("context-")) + open(d + "/context.jsonl").read()
         check(f"[{api}] answers after compaction, with the message in its context", "agent> echo:" in tail and "still there?" in seen,
-              {"answer": "agent> echo:" in tail, "question": "still there?" in seen, "tail": tail[-300:], "context": seen[-500:]})
+              {"answer": "agent> echo:" in tail, "question": "still there?" in seen, "tail": tail[-3000:], "context": seen[-1500:],
+               "state": {k: v for k, v in json.load(open(d + "/state.json")).items() if k in ("status", "compactions", "context_tokens")}})
         p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
