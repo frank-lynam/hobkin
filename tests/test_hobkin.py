@@ -1,6 +1,6 @@
 """End-to-end tests: real hobkin processes against tests/fake_api.py (no real model, no cost).
 
-    python3 tests/test_hobkin.py                 # everything, dependency components in parallel (up to 6 workers)
+    python3 tests/test_hobkin.py                 # everything, dependency components in parallel (up to 4 workers)
     python3 tests/test_hobkin.py --jobs 1        # the original sequential runner
     python3 tests/test_hobkin.py --jobs 12       # more workers, on a machine that has the CPUs and RAM
     python3 tests/test_hobkin.py --only mcp      # the sections whose name or check tags contain a word (repeat, or a,b)
@@ -230,6 +230,56 @@ def sec_unit():
     check("[parallel] exact child selection never reselects a section by tag",
           [s.name for s in chosen_exact(["mcp"])] == ["mcp", "invalid-requests"])
 
+    # Atomic writes keep the destination's mode and don't share a predictable temp file between writers.
+    import threading
+    with tempfile.TemporaryDirectory() as td:
+        path = os.path.join(td, "context.jsonl")
+        with open(path, "w") as f: f.write("old\n")
+        os.chmod(path, 0o600)
+        errors = []
+        def writer(i):
+            try: hk.write_atomic(path, f"value-{i}\n")
+            except Exception as e: errors.append(e)
+        threads = [threading.Thread(target=writer, args=(i,)) for i in range(8)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        check("[atomic] concurrent writers keep the mode, leave no temp files, and don't collide",
+              not errors and os.stat(path).st_mode & 0o7777 == 0o600 and os.listdir(td) == ["context.jsonl"]
+              and open(path).read() in {f"value-{i}\n" for i in range(8)}, (errors, os.listdir(td), oct(os.stat(path).st_mode)))
+
+    # A broken JSON file is set aside (every byte kept, and said), and the update still lands.
+    import contextlib, io
+    with tempfile.TemporaryDirectory() as td:
+        path = os.path.join(td, "limits.json")
+        broken = '{"hits": [this is not json\n'
+        with open(path, "w") as f: f.write(broken)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            result = hk.update_json_locked(path, lambda d: d.update(changed=True), {"hits": []})
+        aside = [n for n in os.listdir(td) if n.startswith("limits.json.broken-")]
+        check("[json] corrupt JSON is set aside, never lost, and the update still lands",
+              len(aside) == 1 and open(os.path.join(td, aside[0])).read() == broken and result == {"hits": [], "changed": True}
+              and json.load(open(path)) == result and "set it aside" in err.getvalue(), (os.listdir(td), err.getvalue()))
+
+    # The secret inventory is best effort: a key file that isn't on this machine is skipped, never fatal
+    with tempfile.TemporaryDirectory() as td:
+        old_shared = hk.SHARED
+        hk.SHARED = os.path.join(td, "shared")
+        agent = os.path.join(td, "agent")
+        os.makedirs(hk.SHARED); os.makedirs(agent)
+        try:
+            with open(os.path.join(td, "here.key"), "w") as f: f.write("key-from-file\n")
+            with open(os.path.join(hk.SHARED, "config.json"), "w") as f:
+                json.dump({"models": {"m": {"key_file": os.path.join(td, "missing.key")}, "n": {"key_file": os.path.join(td, "here.key"),
+                                       "headers": {"X-Auth": "header-value"}}, "bad": []}}, f)
+            got = hk.secret_values(agent)
+            with open(os.path.join(hk.SHARED, "config.json"), "w") as f: f.write("{broken")
+            broken_ok = hk.secret_values(agent) == []
+            check("[stash] the secret inventory takes key files and headers, and skips what isn't there or is broken",
+                  set(got) == {"key-from-file", "header-value"} and broken_ok, (got, broken_ok))
+        finally:
+            hk.SHARED = old_shared
+
 
 @section("api-basics", apis=False)     # (it starts the fake APIs itself)
 def sec_api_basics():
@@ -329,7 +379,7 @@ def sec_api_basics():
         check(f"[{api}] a message while a command runs: answered then (front desk), and the worker hears it with the result",
               any("you answered straight away" in b.get("text", "") and "operator: also check the wiki" in b.get("text", "")
                   and "FRONT DESK: still on it" in b.get("text", "") for b in last_user["content"]), last_user)
-        # stop, queue while stopped, resume
+        # stop, queue while stopped, resume (at a clean boundary: no repair message is owed)
         settled()
         say(d, "/stop"); p.wait(STOP_TIMEOUT)
         check(f"[{api}] /stop exits", p.returncode == 0, p.stderr.read())
@@ -459,7 +509,7 @@ def sec_compaction():
             if json.load(open(d + "/state.json")).get("status") == "idle": break
             time.sleep(0.05)
         say(d, "still there?")
-        for _ in polls(20, 0.05):                   # (an idle compaction right after may archive the message and the answer)
+        for _ in polls(60, 0.05):                   # (an idle compaction right after may archive the message and the answer)
             logs = "".join(read_or_empty(f"{d}/archive/{n}") for n in sorted(os.listdir(d + "/archive")) if n.startswith("out-"))
             tail = (logs + open(d + "/out").read()).split("operator> still there?")
             seen = "".join(read_or_empty(f"{d}/archive/{n}") for n in os.listdir(d + "/archive") if n.startswith("context-")) + open(d + "/context.jsonl").read()
@@ -467,7 +517,8 @@ def sec_compaction():
             time.sleep(0.05)
         tail = tail[-1] if len(tail) > 1 else ""
         seen = "".join(read_or_empty(f"{d}/archive/{n}") for n in os.listdir(d + "/archive") if n.startswith("context-")) + open(d + "/context.jsonl").read()
-        check(f"[{api}] answers after compaction, with the message in its context", "agent> echo:" in tail and "still there?" in seen, tail[-300:])
+        check(f"[{api}] answers after compaction, with the message in its context", "agent> echo:" in tail and "still there?" in seen,
+              {"answer": "agent> echo:" in tail, "question": "still there?" in seen, "tail": tail[-300:], "context": seen[-500:]})
         p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
@@ -1966,10 +2017,21 @@ def sec_stash_file():
     # An agent stashes itself into a file (as break glass's salvage does): no secrets, and it starts anywhere
     h = home("pack", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY",
                       "headers": {"X-Auth": "header-secret"}}, {"idle_prompt": None})
+    cfg_path = h + "/_shared/config.json"; cfg = json.load(open(cfg_path))
+    cfg["models"]["m"]["key_file"] = h + "/model.key"; json.dump(cfg, open(cfg_path, "w"))
+    open(h + "/model.key", "w").write("file-secret\n")
     p, aid, d = start(h)
     open(d + "/secrets.env", "w").write("AWS_SECRET=very-secret\n")
     open(d + "/MEMORY.md", "w").write("Found: the orders db, dumped to s3://acme-backups/salvage/\n")
     open(d + "/work/salvaged.bin", "wb").write(b"x" * (3 * 1024 * 1024))
+    open(d + "/work/secret.bin", "wb").write(b"\x00\xffvery-secret")
+    open(d + "/work/secret.py", "w").write('TOKEN = "file-secret"\n')
+    open(d + "/work/keep.py", "w").write('print("unchanged")\n')
+    open(d + "/work/code.py", "w").write('api_key = os.environ["X"]\ntoken = next(it)\nself.session_id = new_id()\n')
+    open(d + "/work/records.jsonl", "w").write(
+        '{"text":"-----BEGIN PRIVATE KEY-----"}\n{"text":"file-secret -----END PRIVATE KEY-----"}\n')
+    say(d, "remember very-secret file-secret header-secret")   # values available to the stash process must not survive
+    wait_for(d, "echo: remember very-secret file-secret header-secret")
     say(d, "run: python3 $HOBKIN_SELF stash $HOBKIN_ID $HOBKIN_WORK/out --keep-running --max-mb 2 && ls $HOBKIN_WORK/out/$HOBKIN_ID")
     wait_for(d, "Done. Output was")
     p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
@@ -1978,14 +2040,29 @@ def sec_stash_file():
     check("[stash] an agent stashes itself with $HOBKIN_SELF (into a folder)", len(bundles) == 1, os.listdir(d + "/work/out"))
     bundle = os.path.join(d, "work/out", aid, bundles[0])
     tar = tarfile.open(bundle); names = tar.getnames()
-    blob = b"".join(tar.extractfile(m).read() for m in tar.getmembers() if m.isfile() and m.name != "hobkin.py")
+    blob = b"".join(tar.extractfile(m).read() for m in tar.getmembers() if m.isfile())
+    secrets = (b"very-secret", b"file-secret", b"header-secret")
+    leaks = {s.decode(): [m.name for m in tar.getmembers() if m.isfile()
+                          and s in tar.extractfile(m).read()] for s in secrets if s in blob}
     check("[stash] no secrets, keys or model headers; each file once; files over --max-mb left out",
-          b"very-secret" not in blob and b"header-secret" not in blob and len(names) == len(set(names))
+          not leaks and len(names) == len(set(names))
           and not any(n.endswith(("secrets.env", "salvaged.bin", "/in", "/lock")) for n in names)
-          and "hobkin.py" in names and "RESTORE.md" in names, names)
+          and "hobkin.py" in names and "RESTORE.md" in names, leaks or names)
     restore = tar.extractfile("RESTORE.md").read().decode()
     check("[stash] RESTORE.md says how to start it and what was left out", "stash pop " + bundles[0] in restore
           and "--id " + aid in restore and "salvaged.bin" in restore, restore)
+    check("[stash] a binary containing possible secret material is left out and named, not shipped corrupted",
+          not any(n.endswith("secret.bin") for n in names) and "secret.bin" in restore
+          and "binary file contained possible secret material" in restore, (names, restore))
+    check("[stash] source that would be altered is omitted; clean source stays byte-identical",
+          not any(n.endswith("secret.py") for n in names) and "secret.py" in restore
+          and tar.extractfile("agent/work/keep.py").read() == b'print("unchanged")\n', (names, restore))
+    check("[stash] code that only looks like it holds a secret (token = next(it)) stays, byte for byte: exact values only",
+          tar.extractfile("agent/work/code.py").read() == b'api_key = os.environ["X"]\ntoken = next(it)\nself.session_id = new_id()\n', names)
+    record_lines = tar.extractfile("agent/work/records.jsonl").read().decode().splitlines()
+    check("[stash] JSONL redaction never collapses records and every result remains valid JSON",
+          len(record_lines) == 2 and all(isinstance(json.loads(line), dict) for line in record_lines)
+          and "BEGIN PRIVATE KEY" in record_lines[0] and "END PRIVATE KEY" in record_lines[1], record_lines)
     top = os.path.join(BASE, "restored"); os.makedirs(top)
     tar.extract("hobkin.py", top)
     renv = {**os.environ, "HOBKIN_HOME": top + "/home"}
@@ -1997,7 +2074,8 @@ def sec_stash_file():
                         "--api", "anthropic"], env=renv, capture_output=True, text=True, timeout=60)
     rd = top + "/home/" + aid
     try:
-        wait_for(rd, "you've moved"); wait_for(rd, "agent> echo:")
+        wait_for(rd, "agent> echo:")
+        until(lambda: any("you've moved" in json.dumps(m) and "answer from those" in json.dumps(m) for m in ctx(rd)), 30)
         c = ctx(rd)
         check("[stash] the restored copy starts with its memory, told it moved and to answer from what it saved",
               "the orders db" in c[0]["content"] and any("you've moved" in json.dumps(m) and "answer from those" in json.dumps(m)
@@ -2765,10 +2843,14 @@ def sec_free_mode():
     p, a, d = start(free_home("shed", 48761))
     say(d, "keep this: the vault key is in the hollow oak"); until(lambda: "echo:" in outt(d))
     for i in range(14):
+        if not until(lambda: st_of(d).get("status") == "idle", 20):
+            raise AssertionError("shedding agent didn't become idle between commands")
         say(d, f"run: seq 1 {1500 + i}")
         until(lambda: f"{1500 + i}" in outt(d) or "made room" in outt(d), 20); time.sleep(0.3)
         if "made room" in outt(d):
             break
+    if not until(lambda: st_of(d).get("status") == "idle", 20):
+        raise AssertionError("shedding agent didn't become idle before the context check")
     check("[shed] a full context makes room by shedding old output, the conversation kept word for word",
           "made room" in outt(d) and "hollow oak" in ctxt(d) and "[output shed to make room" in ctxt(d)
           and "compacted; note" not in outt(d) and os.listdir(d + "/archive"), outt(d)[-500:])
@@ -3058,8 +3140,8 @@ ap.add_argument("--only", action="append", default=[], metavar="WORD",
                 help="run the sections whose name or check tags contain WORD (and what they need); repeat, or WORD,WORD")
 ap.add_argument("--list", action="store_true", help="list the sections, their check tags and what they need, and exit")
 ap.add_argument("--plan", action="store_true", help="print the selected sections and dependencies as JSON, and exit")
-ap.add_argument("--jobs", type=int, default=int(os.environ.get("HOBKIN_TEST_JOBS", min(6, os.cpu_count() or 2))),
-                help="parallel dependency components (1–16, default: up to 6; 1 is the original sequential runner)")
+ap.add_argument("--jobs", type=int, default=int(os.environ.get("HOBKIN_TEST_JOBS", min(4, os.cpu_count() or 2))),
+                help="parallel dependency components (1–16, default: up to 4; 1 is the original sequential runner)")
 ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
 ap.add_argument("--sections", help=argparse.SUPPRESS)       # exact comma-separated names from parallel_runner
 args = ap.parse_args()

@@ -85,7 +85,7 @@ message. Or run the file directly: python3 hobkin.py ... More: https://github.co
 
 from __future__ import annotations
 
-__version__ = "0.9.4"
+__version__ = "2026.12.20"
 
 import email.utils
 import base64
@@ -1445,13 +1445,29 @@ REDACT = [(re.compile(p, re.S), r) for p, r in (
 
 
 def secret_values(agent_dir: str) -> list[str]:
-    """The values of the secrets an agent holds (secrets.env, shared and its own, and the model keys): masked in
-    anything hobkin sends out. Longest first, so one inside another goes whole."""
+    """The values of the secrets an agent holds (secrets.env, shared and its own, the keys folder, and each configured
+    model's key file, key variable and headers): masked in anything hobkin sends out or stashes. Best effort: a key
+    file that isn't on this machine is skipped, never fatal. Longest first, so one inside another goes whole."""
     vals = list(load_env_file(os.path.join(SHARED, "secrets.env")).values()) + \
         list(load_env_file(os.path.join(agent_dir, "secrets.env")).values())
     keys = os.path.join(SHARED, "keys")
     for n in (os.listdir(keys) if os.path.isdir(keys) else []):
         vals.append(read(os.path.join(keys, n)).strip())
+    env_file = load_env_file(os.path.expanduser("~/.config/hobkin/env"))
+    for path in (os.path.join(SHARED, "config.json"), os.path.join(agent_dir, "config.json")):
+        try:
+            models = (json.loads(read(path) or "{}") or {}).get("models") or {}
+        except (ValueError, AttributeError):
+            continue
+        for m in (models.values() if isinstance(models, dict) else []):
+            if not isinstance(m, dict):
+                continue
+            if isinstance(m.get("key_file"), str):
+                vals.append(read(os.path.expanduser(m["key_file"])).strip())
+            if isinstance(m.get("key_env"), str):
+                vals += [os.environ.get(m["key_env"], ""), env_file.get(m["key_env"], "")]
+            if isinstance(m.get("headers"), dict):
+                vals += [str(v) for v in m["headers"].values()]
     return sorted({v for v in vals if len(v) >= 6}, key=len, reverse=True)
 
 
@@ -1618,10 +1634,34 @@ def write_json(path, data):
 
 
 def write_atomic(path, text):
-    tmp = f"{path}.tmp{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.replace(tmp, path)
+    """Replace a file atomically with a unique temp name, preserving mode bits on a same-owner local filesystem.
+    ACLs and xattrs are not copied; callers keep their own locks for read-modify-write transactions."""
+    path = os.path.abspath(path)
+    directory, base = os.path.dirname(path), os.path.basename(path)
+    try:
+        mode, existed = os.stat(path).st_mode & 0o7777, True
+    except FileNotFoundError:
+        mode, existed = 0o666, False                 # os.open applies the caller's umask, as open() did
+    tmp = os.path.join(directory, f".{base}.{os.getpid()}.{secrets.token_hex(8)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        f = os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        os.unlink(tmp)
+        raise
+    try:
+        with f:
+            f.write(text)
+        if existed:
+            os.chmod(tmp, mode)                       # os.open's umask must not strip an existing file's mode
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def merged(base, over):
@@ -2747,10 +2787,18 @@ LIVE_FRESH = 15 * 60     # the API's numbers count for this long; after that, th
 
 def update_json_locked(path: str, change, default):
     """Read the JSON at `path` (or `default`), apply `change` to it (it changes it in place), write it back, all under
-    a lock, so hobkins sharing the file don't lose each other's writes. Returns the new value."""
+    a lock, so hobkins sharing the file don't lose each other's writes. Returns the new value. Broken JSON is set aside
+    (path.broken-TIME) and reported, never silently overwritten."""
     with open(path + ".lock", "a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
-        data = read_json(path, default)
+        try:
+            data = json.loads(read(path) or "null")
+        except json.JSONDecodeError as e:          # kept, not silently reset: set aside, and this update still lands
+            aside = f"{path}.broken-{time.strftime('%Y%m%d-%H%M%S')}"
+            os.replace(path, aside)
+            print(f"hobkin: {path} isn't valid JSON ({e}); set it aside as {aside} and started from the default", file=sys.stderr)
+            data = None
+        data = default if data is None else data
         change(data)
         write_json(path, data)
         return data
@@ -9323,7 +9371,10 @@ MOVED = ("[from hobkin: you've moved: stashed on {old} {when} and popped here, o
 RESTORE_MD = """# {aid}, stashed {stamp} on {host}
 
 This is hobkin agent {aid}: the program itself (hobkin.py), its instructions, memory, conversation, archive,
-workspace and the field lore, without secrets or API keys. To carry on with it on any machine:
+workspace and the field lore. Keys, secrets.env and model headers are left out, and every file is scrubbed of the
+secret values this agent was configured with (source and binary files holding one are left out instead). A secret it
+was never given (pasted into a chat, say) can't be known: review before sharing.
+To carry on with it anywhere:
 
     tar xzf {name} hobkin.py
     python3 hobkin.py stash pop {name} --no-start
@@ -9425,10 +9476,18 @@ def stop_agent(aid: str, timeout: float = 120) -> None:
 
 def pack_stash(aid: str, out: str, max_bytes: int = STASH_BIG) -> list[str]:
     """The agent (its folder, the shared folder, a consistent copy of the field lore) and hobkin.py itself, as a
-    .tar.gz at `out` that starts again anywhere (RESTORE.md inside says how). No secrets: no keys, secrets.env or
-    model headers. Returns what was left out."""
+    .tar.gz at `out` that starts again anywhere (RESTORE.md inside says how). Keys, secrets.env and model headers are
+    left out, and every other file is scrubbed of the agent's secret values (secret_values: exact strings, and their
+    JSON-escaped forms, so a transcript stays valid JSON). Exact values only, never patterns: a pattern would take
+    `token = next(it)` for a secret and lose a project's code. A source or binary file holding a secret is left out
+    (named in RESTORE.md) rather than shipped altered; hobkin.py itself must hold none. Returns what was left out."""
     d = os.path.join(HOME, aid)
     left = ["keys, secrets.env and model headers (supply them on the new machine)"]
+    values = secret_values(d)
+    raw = sorted({x.encode("utf-8") for v in values for x in (v, json.dumps(v)[1:-1], json.dumps(v, ensure_ascii=False)[1:-1])},
+                 key=len, reverse=True)
+    source_exts = (".py", ".pyw", ".sh", ".bash", ".js", ".ts", ".jsx", ".tsx", ".pl", ".rb", ".php",
+                   ".java", ".c", ".h", ".cc", ".cpp", ".go", ".rs", ".swift", ".kt", ".lua")
 
     def clean_cfg(path):
         cfg = read_json(path, {}, exit_if_broken=True)
@@ -9437,11 +9496,45 @@ def pack_stash(aid: str, out: str, max_bytes: int = STASH_BIG) -> list[str]:
                 m.pop("headers", None)
         return cfg
 
+    def cleaned(data: bytes, arc: str) -> tuple[bytes | None, str | None]:
+        """The file with each secret value replaced by <secret>, or None and why it's left out."""
+        out = data
+        for v in raw:
+            out = out.replace(v, b"<secret>")
+        if out == data:
+            return data, None
+        if b"\0" in data:
+            return None, "binary file contained possible secret material"
+        if arc.lower().endswith(source_exts) or data.startswith(b"#!"):
+            return None, "source or structured file contained possible secret material"
+        return out, None
+
     def add_text(tar, arc, text):
-        data = text.encode()
+        data, _ = cleaned(text.encode("utf-8"), arc + ".txt")
         info = tarfile.TarInfo(arc)
         info.size, info.mtime, info.mode = len(data), int(time.time()), 0o600
         tar.addfile(info, io.BytesIO(data))
+
+    def add_file(tar, full, arc):
+        size = os.path.getsize(full)
+        if size > max_bytes:
+            left.append(f"{arc} ({size // 1024} KB)")
+            return
+        with open(full, "rb") as f:
+            data, reason = cleaned(f.read(), arc)
+        if reason:
+            left.append(f"{arc} ({reason})")
+            return
+        info = tar.gettarinfo(full, arc)
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+
+    def add_program(tar, full, arc):
+        with open(full, "rb") as f:
+            data = f.read()
+        if any(v in data for v in raw):
+            raise ValueError(f"hobkin: {full} contains a configured secret; refusing to stash it")
+        tar.add(full, arc)
 
     def add_tree(tar, src, arc, replaced=()):
         for n in sorted(os.listdir(src)):
@@ -9452,10 +9545,7 @@ def pack_stash(aid: str, out: str, max_bytes: int = STASH_BIG) -> list[str]:
             if os.path.isdir(full):
                 add_tree(tar, full, a)
             elif os.path.isfile(full):
-                if os.path.getsize(full) > max_bytes:
-                    left.append(f"{a} ({os.path.getsize(full) // 1024} KB)")
-                    continue
-                tar.add(full, a, recursive=False)
+                add_file(tar, full, a)
 
     with tempfile.TemporaryDirectory() as t, tarfile.open(out, "w:gz") as tar:
         add_tree(tar, d, "agent", ("config.json", "state.json"))
@@ -9471,12 +9561,12 @@ def pack_stash(aid: str, out: str, max_bytes: int = STASH_BIG) -> list[str]:
                 add_text(tar, "shared/config.json", json.dumps(clean_cfg(os.path.join(SHARED, "config.json")), indent=2) + "\n")
         lore = open_field_lore()
         if lore and os.path.exists(FIELD_LORE):
-            tar.add(str(lore.backup(os.path.join(t, "field.lore.db"))), "field.lore.db")
+            add_file(tar, str(lore.backup(os.path.join(t, "field.lore.db"))), "field.lore.db")
         elif os.path.exists(FIELD_LORE):
             left.append("the field lore (lorewell isn't installed here to copy it safely)")
         add_text(tar, "stash.json", json.dumps({"agent": aid, "host": os.uname().nodename, "at": time.time(),
                                                 "hobkin": __version__}) + "\n")
-        tar.add(os.path.abspath(__file__), "hobkin.py")
+        add_program(tar, os.path.abspath(__file__), "hobkin.py")
         add_text(tar, "RESTORE.md", RESTORE_MD.format(aid=aid, stamp=when_text(time.time()), host=os.uname().nodename,
                                                       name=os.path.basename(out), left="; ".join(left)))
     return left
@@ -9501,7 +9591,10 @@ def stash_one(aid: str, store: StashStore, keep_running: bool = False, auto: boo
     name = time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + f"-{re.sub(r'[^A-Za-z0-9._-]+', '-', me)}.tar.gz"
     with tempfile.TemporaryDirectory() as t:
         out = os.path.join(t, name)
-        left = pack_stash(aid, out, max_bytes)
+        try:
+            left = pack_stash(aid, out, max_bytes)
+        except ValueError as e:
+            sys.exit(str(e))
         size = os.path.getsize(out)
         store.put(out, f"{aid}/{name}")
     store.write_json(f"{aid}/claim.json", {"host": "" if moving else me, "at": time.time(), "from": me, "stash": name})
