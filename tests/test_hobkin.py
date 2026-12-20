@@ -227,6 +227,12 @@ def sec_unit():
             {"name": "c", "needs": [], "final": False}, {"name": "z", "needs": [], "final": True}]
     check("[parallel] dependency components stay ordered and final checks stay in their children",
           [[s["name"] for s in job] for job in pr.components(fake)] == [["a", "b"], ["c"]])
+    blocks = [{p + pr.SLOT_BASE + k * pr.SLOT_STEP for p in pr.PORTS} for k in range(16)]
+    check("[parallel] worker ports stay under the ephemeral range (32768+), each slot its own",
+          max(map(max, blocks)) < 32768 and min(map(min, blocks)) > 1024 and len(set().union(*blocks)) == 16 * len(pr.PORTS))
+    with open(os.path.join(HERE, "test_hobkin.py"), encoding="utf-8") as f:
+        literals = {int(x) for x in re.findall(r"(?<![\d.])(48[0-9]{3})(?!\d)", f.read())}
+    check("[parallel] every 48xxx port in the tests is one the workers move", literals <= set(pr.PORTS), sorted(literals - set(pr.PORTS)))
     check("[parallel] exact child selection never reselects a section by tag",
           [s.name for s in chosen_exact(["mcp"])] == ["mcp", "invalid-requests"])
     check("[prompt] completion reminders replace blocking waits",

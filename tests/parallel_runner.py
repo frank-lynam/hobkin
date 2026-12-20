@@ -20,6 +20,9 @@ import threading
 import time
 
 # Audited five-digit literals in test_hobkin.py. New test ports must be added here.
+# Workers move them below the kernel's ephemeral range (32768-60999 on Linux): a port in it can be any outgoing
+# connection's local port, and was (CI: "Address already in use" on 51790, job after job). Slot k: 207xx + 100k.
+SLOT_BASE, SLOT_STEP = 20000 - 48000, 100
 PORTS = (48701, 48702, 48703, 48704, 48705, 48706, 48761, 48762, 48764, 48765, 48790, 48791)
 PORT_RE = re.compile(r"(?<!\d)(" + "|".join(map(str, PORTS)) + r")(?!\d)")
 EXCLUSIVE = {"services": "systemd", "buckets": "tmux"}   # host-wide resources serialized by name
@@ -155,7 +158,7 @@ def run_jobs(tests_dir, words, jobs):
     test_file = os.path.join(tests_dir, "test_hobkin.py")
     jobs_list = components(plan(test_file, words))
     if not jobs_list:                          # a final-only selection still gets an isolated port range
-        result = run_job(tests_dir, [{"name": "invalid-requests"}], 0, 1000)
+        result = run_job(tests_dir, [{"name": "invalid-requests"}], 0, SLOT_BASE)
         print_result(result)
         return result["returncode"]
     failed = False
@@ -176,7 +179,7 @@ def run_jobs(tests_dir, words, jobs):
                         raise RunnerStopped()
                 if STOPPING.is_set():
                     raise RunnerStopped()
-                return run_job(tests_dir, job, slot, (slot + 1) * 1000)
+                return run_job(tests_dir, job, slot, SLOT_BASE + slot * SLOT_STEP)
         finally:
             slots.put(slot)
 
