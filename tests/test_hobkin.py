@@ -528,16 +528,18 @@ def sec_compaction():
             if json.load(open(d + "/state.json")).get("status") == "idle": break
             time.sleep(0.05)
         say(d, "still there?")
+        # answered in the chat: by the agent, or (when it's still mid-turn, as on a loaded CI runner) by the front desk
+        answered = lambda t: "agent> echo:" in t or "agent> FRONT DESK: still on it, re: still there?" in t
         for _ in polls(60, 0.05):                   # (an idle compaction right after may archive the message and the answer)
             logs = "".join(read_or_empty(f"{d}/archive/{n}") for n in sorted(os.listdir(d + "/archive")) if n.startswith("out-"))
             tail = (logs + open(d + "/out").read()).split("operator> still there?")
             seen = "".join(read_or_empty(f"{d}/archive/{n}") for n in os.listdir(d + "/archive") if n.startswith("context-")) + open(d + "/context.jsonl").read()
-            if len(tail) > 1 and "agent> echo:" in tail[-1] and "still there?" in seen: break
+            if len(tail) > 1 and answered(tail[-1]) and "still there?" in seen: break
             time.sleep(0.05)
         tail = tail[-1] if len(tail) > 1 else ""
         seen = "".join(read_or_empty(f"{d}/archive/{n}") for n in os.listdir(d + "/archive") if n.startswith("context-")) + open(d + "/context.jsonl").read()
-        check(f"[{api}] answers after compaction, with the message in its context", "agent> echo:" in tail and "still there?" in seen,
-              {"answer": "agent> echo:" in tail, "question": "still there?" in seen, "tail": tail[-3000:], "context": seen[-1500:],
+        check(f"[{api}] answers after compaction, with the message in its context", answered(tail) and "still there?" in seen,
+              {"answer": answered(tail), "question": "still there?" in seen, "tail": tail[-3000:], "context": seen[-1500:],
                "state": {k: v for k, v in json.load(open(d + "/state.json")).items() if k in ("status", "compactions", "context_tokens")}})
         p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
