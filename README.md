@@ -1442,7 +1442,14 @@ reported in the team chat`). Run it before and after a change.
 
 ## Tests
 
-    python3 tests/test_hobkin.py
+    python3 tests/test_hobkin.py          # independent sections in parallel, up to 6 workers
+    python3 tests/test_hobkin.py --jobs 1 # the original sequential runner
+    python3 tests/test_hobkin.py --jobs 12
+    HOBKIN_TEST_PROFILE=1 python3 tests/test_hobkin.py --jobs 1  # per-section timings
+
+Dependent sections stay together and in order. Parallel workers use disposable source
+copies and separate fake-API port ranges; systemd and fixed-name tmux checks serialize
+per resource. Every worker still runs its own invalid-request check.
 
 These start real hobkin processes against `tests/fake_api.py`: a local
 stand-in for both APIs that rejects malformed conversations. So the tests cost

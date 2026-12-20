@@ -1,6 +1,8 @@
 """End-to-end tests: real hobkin processes against tests/fake_api.py (no real model, no cost).
 
-    python3 tests/test_hobkin.py                 # everything, in order (10-20 minutes)
+    python3 tests/test_hobkin.py                 # everything, dependency components in parallel (up to 6 workers)
+    python3 tests/test_hobkin.py --jobs 1        # the original sequential runner
+    python3 tests/test_hobkin.py --jobs 12       # more workers, on a machine that has the CPUs and RAM
     python3 tests/test_hobkin.py --only mcp      # the sections whose name or check tags contain a word (repeat, or a,b)
     python3 tests/test_hobkin.py --list          # the sections, their tags, and what each needs run first
 
@@ -8,10 +10,11 @@ Each block of checks is a section (a function below, marked @section). A section
 (fake_apis(), done for it unless apis=False), the fake web server (fake_web()), its own home. Where one carries on
 from another's agent (the s1 setup and its lore, say), it names that section in needs=, and --only runs that first.
 """
-import argparse, gzip, inspect, json, os, types, re, select, urllib.request, subprocess, sys, time, shutil, signal, tempfile
+import argparse, gzip, inspect, json, os, types, re, select, socket, urllib.request, subprocess, sys, time, shutil, signal, tempfile
 # Run from inside an agent (a hobkin or claudekin shell), these would leak in: the test agents would think they're it
 for _k in [k for k in os.environ if k.startswith(("HOBKIN_", "CLAUDEKIN_"))]:
-    del os.environ[_k]
+    if _k not in {"HOBKIN_TEST_JOBS", "HOBKIN_TEST_PROFILE"}:
+        del os.environ[_k]
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOB = os.path.join(HERE, "..", "hobkin.py")
 sys.path.insert(0, os.path.join(HERE, ".."))          # `import hobkin` in the sections that look inside it
@@ -20,11 +23,29 @@ LOG = os.path.join(BASE, "fake_api.log")
 os.environ["FAKE_API_LOG"] = LOG
 procs = []
 mocks = {}
+STOP_TIMEOUT = 30                                    # cleanup only: parallel workers may be scheduled late
+def polls(seconds, every):
+    """Keep the original timeout while polling more often."""
+    return range(round(seconds / every))
+def wait_port(port, process, timeout=5):
+    """Wait until a fixture accepts connections, rather than sleeping through its startup."""
+    end = time.monotonic() + timeout
+    while True:
+        if process.poll() is not None:
+            raise RuntimeError(f"fixture on port {port} exited with {process.returncode}")
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+                return
+        except OSError:
+            if time.monotonic() >= end:
+                raise RuntimeError(f"fixture on port {port} didn't start within {timeout}s")
+            time.sleep(0.02)
+
 def mock(port, ctx, listctx="list"):
     # One fake API per port: a section run on its own starts what it uses; in a whole run, the first start stands
     if port not in mocks:
         mocks[port] = subprocess.Popen([sys.executable, os.path.join(HERE, "fake_api.py"), str(port), str(ctx), listctx])
-        procs.append(mocks[port]); time.sleep(0.5)
+        procs.append(mocks[port]); wait_port(port, mocks[port])
     return mocks[port]
 def home(name, model_cfg, extra=None):
     h = os.path.join(BASE, name); os.makedirs(h + "/_shared", exist_ok=True)
@@ -38,9 +59,9 @@ def start(h, aid=None, **extra_env):
     procs.append(p)
     if not aid: aid = p.stdout.readline().strip()
     d = os.path.join(h, aid)
-    for _ in range(50):
+    for _ in polls(5, 0.02):
         if os.path.exists(d + "/in") and "up:" in open(d + "/out").read() if os.path.exists(d + "/out") else False: break
-        time.sleep(0.1)
+        time.sleep(0.02)
     return p, aid, d
 def say(d, text):
     # Non-blocking: an agent that has died (nothing reading its FIFO) fails the test at once, never hangs it
@@ -51,7 +72,7 @@ def wait_for(d, needle, t=15, file="out"):
     end = time.time() + t
     while time.time() < end:
         if os.path.exists(os.path.join(d, file)) and needle in open(os.path.join(d, file)).read(): return True
-        time.sleep(0.1)
+        time.sleep(0.02)
     raise AssertionError(f"timeout waiting for {needle!r} in {file}:\n" + open(os.path.join(d, "out")).read()[-1500:])
 def read_or_empty(path):                                   # (older archives are gzipped)
     if not os.path.exists(path): return ""
@@ -75,7 +96,7 @@ def until(cond, t=30):
         try:
             if cond(): return True
         except (OSError, ValueError, KeyError): pass
-        time.sleep(0.2)
+        time.sleep(0.05)
     return False
 def st_of(d): return json.load(open(d + "/state.json"))
 def fake_apis():
@@ -99,7 +120,7 @@ def fake_web():
         ossl("x509", "-req", "-in", f"{who}.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
              "-out", f"{who}.pem", "-days", "2", *extra)
     web = subprocess.Popen([sys.executable, os.path.join(HERE, "fake_web.py"), "48790", "48791", certs]); procs.append(web)
-    time.sleep(0.8)
+    wait_port(48790, web)                    # both sockets are bound before the plain server enters serve_forever
     web_certs.append(certs); return certs
 # free mode's homes (the default outside these tests: most checks here are of guided mode)
 def free_home(name, port=48762, extra=None, model_extra=None):
@@ -130,11 +151,46 @@ def chosen_sections(words):
         for n in by_name[todo.pop()].needs:
             if n not in want: want.add(n); todo.append(n)
     return [s for s in SECTIONS if s.name in want or (s.final and want)]
+def chosen_exact(names):
+    """Exact section names for parallel children (unlike --only, never reselect by check tag)."""
+    by_name = {s.name: s for s in SECTIONS}
+    want = set(names)
+    unknown = want - set(by_name)
+    if unknown:
+        raise ValueError(f"unknown sections: {', '.join(sorted(unknown))}")
+    todo = list(want)
+    while todo:
+        for name in by_name[todo.pop()].needs:
+            if name not in want:
+                want.add(name); todo.append(name)
+    return [s for s in SECTIONS if s.name in want or (s.final and want)]
+
+
+def any_working(states):
+    for path in states:
+        try:
+            if json.load(open(path)).get("status") == "working": return True
+        except (OSError, ValueError):
+            pass
+    return False
+
+
 def run_sections(chosen, whole):
     for s in chosen:
         if s.final and not whole and not os.path.exists(LOG): continue      # (no fake API ran: nothing to look at)
         if s.apis: fake_apis()
-        s.fn()
+        started = time.monotonic()
+        if os.environ.get("HOBKIN_TEST_PROFILE"):
+            print(f"[profile] START {s.name}", flush=True)
+        try:
+            s.fn()
+            if s is not chosen[-1]:               # don't let one section's wrap-up leak into the next section
+                states = [os.path.join(root, "state.json") for root, _, files in os.walk(BASE) if "state.json" in files]
+                if not until(lambda: not any_working(states), 30):
+                    raise AssertionError(f"agents still working after section {s.name}")
+        finally:
+            if os.environ.get("HOBKIN_TEST_PROFILE"):
+                print(f"[profile] {s.name}: {time.monotonic() - started:.2f}s", flush=True)
 
 
 @section("unit", apis=False)
@@ -164,6 +220,16 @@ def sec_unit():
     check("two models: no guessing which", hk.endpoint_model("http://x/v1", "qwen", None, None).query_limits()[0] is None)
     check("two models: its own entry", hk.endpoint_model("http://x/v1", "other", None, None).query_limits()[0] == 9)
 
+    import parallel_runner as pr
+    remapped, mapped = pr.check_remapping()
+    check("[parallel] worker port remapping covers URLs and command payloads", remapped, mapped)
+    fake = [{"name": "a", "needs": [], "final": False}, {"name": "b", "needs": ["a"], "final": False},
+            {"name": "c", "needs": [], "final": False}, {"name": "z", "needs": [], "final": True}]
+    check("[parallel] dependency components stay ordered and final checks stay in their children",
+          [[s["name"] for s in job] for job in pr.components(fake)] == [["a", "b"], ["c"]])
+    check("[parallel] exact child selection never reselects a section by tag",
+          [s.name for s in chosen_exact(["mcp"])] == ["mcp", "invalid-requests"])
+
 
 @section("api-basics", apis=False)     # (it starts the fake APIs itself)
 def sec_api_basics():
@@ -172,20 +238,24 @@ def sec_api_basics():
         base = f"http://127.0.0.1:{port}" + ("/v1" if api == "openai" else "")
         h = home(api, {"api": api, "base_url": base, "model": "fake", "key_env": "TESTKEY"})
         p, aid, d = start(h)
+        def settled():                            # a log line can precede the rest of its turn and wrap-up
+            if not until(lambda: st_of(d).get("status") == "idle", 15):
+                raise AssertionError("agent didn't become idle: " + open(d + "/out").read()[-500:])
         st = json.load(open(d + "/state.json"))
         check(f"[{api}] a new agent gets a pronounceable name", re.fullmatch(r"[bdfghjlmnprstvz][aeiou][bdglmnprstvz]kin", aid), aid)
         check(f"[{api}] context size from API", st.get("context_tokens") == 100000, st)
         say(d, "run: echo hello > a.txt && cat a.txt && echo FOO=$FOO KEY=${TESTKEY:-unset}")
         wait_for(d, "Done. Output was")
         check(f"[{api}] command ran in workspace", open(d + "/work/a.txt").read() == "hello\n")
-        for _ in range(50):                                   # the wrap-up exchange follows the reply
+        for _ in polls(10, 0.05):                                   # the wrap-up exchange follows the reply
             c = ctx(d)
             if len(c) >= 7: break
-            time.sleep(0.2)
+            time.sleep(0.05)
         check(f"[{api}] context file: system, task, tool round, reply, wrap-up check, reply",
               [m["role"] for m in c] == ["system", "user", "assistant", "user", "assistant", "user", "assistant"]
               and c[5]["content"][0]["text"].startswith("[hobkin: wrap-up check!"), [m["role"] for m in c])
         wait_for(d, "aside> ")
+        settled()
         out_ = open(d + "/out").read()
         check(f"[{api}] what it says in the wrap-up, after its report, is an aside (chat hides it by default)",
               out_.index("agent> Done. Output was") < out_.index("aside> "), out_[-400:])
@@ -196,32 +266,35 @@ def sec_api_basics():
                                env={**os.environ, "HOBKIN_HOME": h, "HOBKIN_ID": aid}, capture_output=True, text=True)
             queued = read_or_empty(h + "/zbodkin/queue")
             say(d, "run: echo neighbours"); wait_for(d, "Output was: neighbours")
+            settled()
             sysp = json.dumps(ctx(d)[0])
             check("[neighbours] the prompt names the other hobkins here and how to reach them; a send from a hobkin says who it's from",
                   "zbodkin" in sysp and "own workspace" in sysp and "send NAME" in sysp and f"[from {aid}] hello neighbour" in queued,
                   (queued, sysp[-1200:]))
             shutil.rmtree(h + "/zbodkin")
             say(d, "one-by-one: 5")                           # a model making its calls one reply at a time
-            for _ in range(100):
+            for _ in polls(20, 0.05):
                 texts = [b.get("text", "") for m in ctx(d) if m["role"] == "user" for b in m["content"] if isinstance(b, dict)]
                 if any("replies in a row with one tool call each" in t for t in texts) and "chain-5" in open(d + "/out").read():
                     break
-                time.sleep(0.2)
+                time.sleep(0.05)
             nudges = sum("replies in a row with one tool call each" in t for t in texts)
             check("[batching] replies with one tool call each, four in a row: hobkin says so, once a turn", nudges == 1, nudges)
+            settled()
             say(d, "run: echo summary && echo long-summary")  # its report comes only after the wrap-up check
             wait_for(d, "All tests pass now")
             tail = open(d + "/out").read().split("echo summary")[-1]
             check("[chat] a summary given at the wrap-up is talk, not an aside", "agent> Here's what I did:" in tail, tail[-500:])
+            settled()                                             # the report precedes the rest of the wrap-up turn
         # the shell keeps its folder between calls (and says where it is)
         say(d, "run: mkdir -p sub/deeper && cd sub/deeper")
-        wait_for(d, "now in sub/deeper/ in your workspace")
+        wait_for(d, "now in sub/deeper/ in your workspace"); settled()
         say(d, "run: pwd && echo $HOBKIN_MEMORY")
-        wait_for(d, "    " + d + "/work/sub/deeper\n    " + d + "/MEMORY.md")
+        wait_for(d, "    " + d + "/work/sub/deeper\n    " + d + "/MEMORY.md"); settled()
         check(f"[{api}] cd carries over; HOBKIN_MEMORY set", True)
         say(d, "run: cd .. && rmdir deeper")
-        wait_for(d, "now in sub/ in your workspace")
-        say(d, "run: cd $HOBKIN_WORK && echo back-home"); wait_for(d, "Done. Output was: back-home")
+        wait_for(d, "now in sub/ in your workspace"); settled()
+        say(d, "run: cd $HOBKIN_WORK && echo back-home"); wait_for(d, "Done. Output was: back-home"); settled()
         if api == "anthropic":   # images arrive inside the tool result
             import base64 as _b64
             open(d + "/work/dot.png", "wb").write(_b64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=="))
@@ -229,15 +302,17 @@ def sec_api_basics():
             res = last_results(d)["content"][0]["content"]
             check("[image] anthropic: an image block inside the tool result", isinstance(res, list)
                   and res[1]["type"] == "image" and res[1]["source"]["media_type"] == "image/png", str(res)[:200])
+            settled()
         # an error inside a 200 response (OpenRouter's 504, Anthropic's overloaded) is retried, not a pause
         say(d, "hiccup please"); wait_for(d, "echo: hiccup please", 20)
         check(f"[{api}] an upstream error in a 200 body is retried", "model busy (5" in open(d + "/out").read()
               and "pausing until you send" not in open(d + "/out").read())
+        settled()
         # secrets + live send via CLI
         open(d + "/secrets.env", "w").write("FOO=bar\n")
         r = subprocess.run([sys.executable, HOB, "send", aid, "run: echo FOO=$FOO"], env={**os.environ, "HOBKIN_HOME": h}, capture_output=True, text=True)
         check(f"[{api}] send to running agent", "sent to" in r.stdout, r.stdout + r.stderr)
-        wait_for(d, "FOO=bar")
+        wait_for(d, "FOO=bar"); settled()
         # second process on same id refuses
         r = subprocess.run([sys.executable, HOB, aid], env={**os.environ, "HOBKIN_HOME": h}, capture_output=True, text=True, timeout=10)
         check(f"[{api}] lock prevents double start", "already running" in r.stderr, r.stderr)
@@ -255,7 +330,8 @@ def sec_api_basics():
               any("you answered straight away" in b.get("text", "") and "operator: also check the wiki" in b.get("text", "")
                   and "FRONT DESK: still on it" in b.get("text", "") for b in last_user["content"]), last_user)
         # stop, queue while stopped, resume
-        say(d, "/stop"); p.wait(10)
+        settled()
+        say(d, "/stop"); p.wait(STOP_TIMEOUT)
         check(f"[{api}] /stop exits", p.returncode == 0, p.stderr.read())
         r = subprocess.run([sys.executable, HOB, "send", aid, "hello while you were out"], env={**os.environ, "HOBKIN_HOME": h}, capture_output=True, text=True)
         check(f"[{api}] queued when stopped", "queued" in r.stdout, r.stdout)
@@ -263,6 +339,7 @@ def sec_api_basics():
         p, _, d = start(h, aid)
         wait_for(d, "echo: hello while you were out")
         check(f"[{api}] resumed with context kept", len(ctx(d)) == n + 2, (n, len(ctx(d))))
+        settled()
         r = subprocess.run([sys.executable, HOB, "list"], env={**os.environ, "HOBKIN_HOME": h}, capture_output=True, text=True)
         check(f"[{api}] list shows it", aid in r.stdout and "idle" in r.stdout, r.stdout)
         # chat, piped: sends, prints the reply, exits
@@ -326,14 +403,14 @@ def sec_api_basics():
               in open(d + "/context.jsonl").read(), open(d + "/context.jsonl").read()[-600:])
         check(f"[{api}] chat history saved",     # libedit (macOS, some builds) writes spaces as \040
               "typed in a terminal" in open(d + "/.chat_history").read().replace("\\040", " "))
-        p.send_signal(signal.SIGTERM); p.wait(10)
+        p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
         # crash repair: context ending in an unanswered tool call
         c = ctx(d); assert c[-1]["role"] == "assistant"; c[-1] = {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_crash", "name": "bash", "input": {"command": "echo never"}}]}
         open(d + "/context.jsonl", "w").write("\n".join(json.dumps(m) for m in c) + "\n")
         p, _, d = start(h, aid)
         wait_for(d, "Done. Output was: Not run: hobkin restarted")
         check(f"[{api}] crash repaired and continued", True)
-        p.send_signal(signal.SIGTERM); p.wait(10)
+        p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
         check(f"[{api}] no invalid requests", "INVALID" not in open(LOG).read())
 
 
@@ -353,7 +430,7 @@ def sec_compaction():
         for i in range(20):                                  # until the window has overflowed and been compacted
             say(d, f"run: seq 1 {1000 + i}")
             end = time.time() + 20
-            while time.time() < end and not said_anywhere(f"{1000 + i}"): time.sleep(0.2)
+            while time.time() < end and not said_anywhere(f"{1000 + i}"): time.sleep(0.05)
             assert said_anywhere(f"{1000 + i}"), "timeout waiting for " + str(1000 + i) + ":\n" + open(d + "/out").read()[-1500:]
             time.sleep(0.3)
             if "compacted; note" in open(d + "/out").read() and i >= 3:
@@ -373,24 +450,25 @@ def sec_compaction():
             logs = [d + "/out"] + [f"{d}/archive/{n}" for n in os.listdir(d + "/archive") if n.startswith("out-")]
             return f"seq 1 {last_n}" in open(d + "/context.jsonl").read() or any(
                 str(last_n) in seg for f in logs for seg in read_or_empty(f).split("compacted; note")[1:])
-        for _ in range(50):
+        for _ in polls(10, 0.05):
             if survived(): break
-            time.sleep(0.2)
+            time.sleep(0.05)
         check(f"[{api}] request survives compaction (in the context, or answered after a compaction, in any log: a later "
               "compaction can archive the answer)", survived())
-        for _ in range(100):                                   # let the last turn finish first
+        for _ in polls(20, 0.05):                                   # let the last turn finish first
             if json.load(open(d + "/state.json")).get("status") == "idle": break
-            time.sleep(0.2)
+            time.sleep(0.05)
         say(d, "still there?")
-        for _ in range(100):                   # (an idle compaction right after may archive the message and the answer)
+        for _ in polls(20, 0.05):                   # (an idle compaction right after may archive the message and the answer)
             logs = "".join(read_or_empty(f"{d}/archive/{n}") for n in sorted(os.listdir(d + "/archive")) if n.startswith("out-"))
             tail = (logs + open(d + "/out").read()).split("operator> still there?")
-            if len(tail) > 1 and "agent> echo:" in tail[-1]: break
-            time.sleep(0.2)
+            seen = "".join(read_or_empty(f"{d}/archive/{n}") for n in os.listdir(d + "/archive") if n.startswith("context-")) + open(d + "/context.jsonl").read()
+            if len(tail) > 1 and "agent> echo:" in tail[-1] and "still there?" in seen: break
+            time.sleep(0.05)
         tail = tail[-1] if len(tail) > 1 else ""
         seen = "".join(read_or_empty(f"{d}/archive/{n}") for n in os.listdir(d + "/archive") if n.startswith("context-")) + open(d + "/context.jsonl").read()
         check(f"[{api}] answers after compaction, with the message in its context", "agent> echo:" in tail and "still there?" in seen, tail[-300:])
-        p.send_signal(signal.SIGTERM); p.wait(10)
+        p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 @section("front-desk")
@@ -415,7 +493,7 @@ def sec_front_desk():
     same = fd and len(reqs) > fd[-1] + 1 and reqs[fd[-1]]["messages"][:-1] == reqs[fd[-1] + 1]["messages"][:len(reqs[fd[-1]]["messages"]) - 1]
     check("[front desk] its request is the worker's conversation plus the message (a local KV cache is reused)", same,
           [len(r["messages"]) for r in reqs[-3:]])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -428,9 +506,9 @@ def sec_context_budget():
     base = json.load(open(d + "/state.json"))
     say(d, 'call: goal {"goal": "count them", "what_would": "z", "steps": ["count", "report"]}')
     wait_for(d, "Goal set")
-    for _ in range(50):
+    for _ in polls(5, 0.02):
         if json.load(open(d + "/state.json")).get("status") == "idle": break
-        time.sleep(0.1)
+        time.sleep(0.02)
     say(d, 'multi-call: [["bash", {"command": "seq 1 9000"}], ["goal", {"done": [1]}]]')
     wait_for(d, "compacted; note", 20)
     why = "".join(read_or_empty(f"{d}/archive/{n}") for n in os.listdir(d + "/archive") if n.startswith("out-"))
@@ -444,7 +522,7 @@ def sec_context_budget():
     check("[context] mid-task, the last two command results come over (what it was just looking at)",
           "[Result of the command before it]" in first and "9000" in first and "[Result of your last command]" in first,
           first[-1500:])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 @section("context-default")
@@ -455,19 +533,19 @@ def sec_context_default():
     p, aid, d = start(h)
     say(d, 'call: goal {"goal": "count them", "what_would": "z", "steps": ["count", "report"]}')
     wait_for(d, "Goal set")
-    for _ in range(50):
+    for _ in polls(5, 0.02):
         if json.load(open(d + "/state.json")).get("status") == "idle": break
-        time.sleep(0.1)
+        time.sleep(0.02)
     say(d, 'multi-call: [["bash", {"command": "seq 1 9000"}], ["goal", {"done": [1]}]]')
-    for _ in range(100):
+    for _ in polls(10, 0.02):
         if "Ticked" in open(d + "/context.jsonl").read() and json.load(open(d + "/state.json")).get("status") == "idle": break
-        time.sleep(0.1)
+        time.sleep(0.02)
     time.sleep(1)
     st = json.load(open(d + "/state.json"))
     share = (st.get("last_input_tokens") or 0) / 24000
     check("[context] by default, past half but under 0.75: a ticked step doesn't compact",
           "compacting" not in open(d + "/out").read() and not os.path.isdir(d + "/archive"), (share, open(d + "/out").read()[-400:]))
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 @section("context-idle")
@@ -480,15 +558,15 @@ def sec_context_idle():
     say(d, "run: seq 1 7000")              # past half the budget, but not nearly full (that compacts mid-task)
     wait_for(d, "compacted; note", 20)
     why = "".join(read_or_empty(f"{d}/archive/{n}") for n in os.listdir(d + "/archive") if n.startswith("out-"))
-    for _ in range(50):
+    for _ in polls(5, 0.02):
         if json.load(open(d + "/state.json")).get("status") == "idle": break
-        time.sleep(0.1)
+        time.sleep(0.02)
     time.sleep(1)
     msgs = ctx(d)[1:]
     check("[context] between tasks it compacts while idle, without waking itself", len(msgs) == 1
           and "compacting context (a task is done" in why
           and "nothing in progress" in msgs[0]["content"][0]["text"], [m["role"] for m in msgs])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -518,7 +596,7 @@ def sec_skills():
     check("[skills] bodies aren't inlined", "SECRET-BODY-TEXT" not in system)
     check("[skills] folder name used when there's no front matter", "**nofront**: (no description)" in system, system[-900:])
     check("[skills] the agent can read one", "SECRET-BODY-TEXT" in open(d + "/out").read())
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 @section("shell")
@@ -550,7 +628,7 @@ def sec_shell():
     wait_for(d, "Done. Output was: fresh A= login=")
     after = open(d + "/out").read().split("(fresh shell)")[-1]
     check("[shell] reset starts fresh in the workspace", "=> (exit code 0; now in your workspace)\n    fresh A= login=from-profile" in after, after[:400])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -596,9 +674,9 @@ def sec_files():
     open(d + "/work/t/dot.png", "wb").write(png)
     before = open(LOG).read().count('"image_url"')
     call("view_image", {"path": "t/dot.png"}, "Done. Output was: ")
-    for _ in range(50):
+    for _ in polls(5, 0.02):
         if open(LOG).read().count('"image_url"') > before: break
-        time.sleep(0.1)
+        time.sleep(0.02)
     check("[image] openai-style: sent as image_url after the tool result", open(LOG).read().count('"image_url"') > before)
     open(d + "/work/t/big.png", "wb").write(png + b"0" * (6 * 1024 * 1024))
     call("view_image", {"path": "t/big.png"}, "images must be under 5 MB")
@@ -613,7 +691,7 @@ def sec_files():
     call("skill", {"name": "nope"}, "No skill named 'nope'. Skills: ")
     check("[skill] an unknown skill names the ones there are (with lorewell, the history skill too)",
           re.search(r"No skill named 'nope'\. Skills: (history, )?release", open(d + "/context.jsonl").read()) is not None)
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 @section("rpm")
@@ -632,9 +710,9 @@ def sec_rpm():
                   and not f.endswith((".usage", ".lock", ".json", ".blocked"))]     # (its companions: usage, limits)
     check("[rpm] one shared request log, no key in it", len(rate_files) == 1 and "test-key" not in rate_files[0]
           and len(open(h + "/_shared/" + rate_files[0]).read().split()) == 3, rate_files)
-    say(d2, "/stop"); p2.wait(10)
+    say(d2, "/stop"); p2.wait(STOP_TIMEOUT)
     check("[rpm] /stop works while waiting", p2.returncode == 0)
-    p1.send_signal(signal.SIGTERM); p1.wait(10)
+    p1.send_signal(signal.SIGTERM); p1.wait(STOP_TIMEOUT)
 
 
 @section("keys")
@@ -663,7 +741,7 @@ def sec_config():
     p, aid, d = start(h, "cfg2")
     check("[config] the only model is used when \"model\" isn't set", "up: m (fake via" in open(d + "/out").read())
     os.makedirs(d, exist_ok=True)
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
     json.dump({"models": {"m": {"requests_per_minute": 99}, "extra": {"api": "openai", "base_url": "http://x/v1", "model": "y"}}},
               open(d + "/config.json", "w"))
     r = subprocess.run([sys.executable, HOB, "cfg2"], env={**os.environ, "HOBKIN_HOME": h, "TESTKEY": "test-key"},
@@ -679,7 +757,7 @@ def sec_reminders():
     p, aid, d = start(h)
     def tool(name, args, marker):
         say(d, f"call: {name} " + json.dumps(args)); wait_for(d, marker, file="context.jsonl")
-    tool("remind", {"message": "check the build log", "in": "12s"}, "Reminder #1 set for")
+    tool("remind", {"message": "check the build log", "in": "2s"}, "Reminder #1 set for")
     wait_for(d, "reminder> [Reminder #1", 20)
     wait_for(d, "agent> echo: [Reminder #1", 10)
     check("[remind] fires on its own while idle", json.load(open(d + "/reminders.json"))["items"] == [])
@@ -701,7 +779,7 @@ def sec_reminders():
     check("[remind] listed in the system prompt", "# Your reminders" in ctx(d)[0]["content"] and "daily standup notes" in ctx(d)[0]["content"])
     tool("reminders", {"cancel": 4}, "Cancelled reminder #4")
     say(d, "/reminders"); wait_for(d, "#5: ")
-    say(d, "/stop"); p.wait(10)
+    say(d, "/stop"); p.wait(STOP_TIMEOUT)
     data = json.load(open(d + "/reminders.json"))
     check("[remind] cancel removed it", [r["id"] for r in data["items"]] == [5], data)
     three_days_ago = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 3 * 86400 - 600))
@@ -714,14 +792,14 @@ def sec_reminders():
     open(d + "/reminders.json", "w").write("{broken")
     say(d, "hello"); wait_for(d, "echo: hello"); say(d, "again"); wait_for(d, "echo: again")
     check("[remind] a broken reminders.json is reported once", open(d + "/out").read().count("isn't valid JSON") == 1)
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 @section("operator")
 def sec_operator():
     # operator: names the sender of direct messages; automatic ones are marked as such
     h = home("who", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
-             {"operator": "frank", "idle_prompt": "Check for new work.", "idle_seconds": 3})
+             {"operator": "frank", "idle_prompt": "Check for new work.", "idle_seconds": 1})
     p, aid, d = start(h)
     wait_for(d, "echo: Check for new work.", 10)
     say(d, "hello there"); wait_for(d, "echo: hello there")
@@ -729,8 +807,8 @@ def sec_operator():
     texts = [b.get("text", "") for m in users for b in m["content"]]
     check("[who] direct messages say who sent them", any(re.match(r"\[message from frank, \w+ [\d-]+ [\d:]+: they're talking with you now\. Answer them in your reply\]\nhello there\n\[hobkin: a task or an idea\?", t) for t in texts), texts)
     check("[who] idle prompt is marked automatic", any(re.match(r"\[from hobkin: idle prompt, \w+ [\d-]+ [\d:]+\]\nCheck for new work\.$", t) for t in texts), texts)
-    for _ in range(3):                                   # idle_seconds is 3: they'd fire by now if not paused
-        time.sleep(2)
+    for _ in range(3):                                   # past the 1s idle setting: they'd fire by now if not paused
+        time.sleep(1)
     after_hello = open(d + "/out").read().split("frank> hello there")[-1]
     check("[chat] idle prompts wait while someone's talking with it", "idle prompt" not in after_hello, after_hello[-400:])
     say(d, "silent-run: echo shh"); wait_for(d, "Done. Output was: shh")
@@ -748,7 +826,7 @@ def sec_operator():
     r = subprocess.run([sys.executable, HOB, "chat", aid], input="via chat\n", env={**os.environ, "HOBKIN_HOME": h},
                        capture_output=True, text=True, timeout=30)
     check("[who] chat doesn't echo your own (named) messages", "echo: via chat" in r.stdout and "frank> via chat" not in r.stdout, r.stdout)
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 @section("thinking")
@@ -765,7 +843,7 @@ def sec_thinking():
                 else {"reasoning_effort": "high"})
         check(f"[{api}] thinking/effort/extra_body in the request", all(sent.get(k) == v for k, v in want.items())
               and sent.get("metadata") == {"user_id": "t"}, {k: sent.get(k) for k in ("thinking", "output_config", "reasoning_effort", "metadata")})
-        p.send_signal(signal.SIGTERM); p.wait(10)
+        p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -782,12 +860,12 @@ def sec_config_warnings():
           and "setting 'compact_at' should be int or float, not \"0.8\"" in out, out[:900])
     # committee-speak in a reply gets one voice nudge
     say(d, "robust comprehensive seamless synergy leverage")
-    for _ in range(50):
+    for _ in polls(10, 0.05):
         if any(b.get("text", "").startswith("[hobkin: that reads like a committee") for m in ctx(d) for b in m["content"] if m["role"] == "user"): break
-        time.sleep(0.2)
+        time.sleep(0.05)
     nudges = sum(b.get("text", "").startswith("[hobkin: that reads like a committee") for m in ctx(d) for b in m["content"] if m["role"] == "user")
     check("[voice] a committee-speak reply gets one nudge", nudges == 1, nudges)
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 @section("rate-limits")
@@ -813,19 +891,19 @@ def sec_rate_limits():
     marker = "rate limited by the API; the API said when (retry-after)"
     seen = open(d1 + "/out").read().count(marker)
     say(d1, "ratelimit:6:header shared")
-    for _ in range(100):                                   # a new occurrence, not one from earlier
+    for _ in polls(10, 0.02):                                   # a new occurrence, not one from earlier
         if open(d1 + "/out").read().count(marker) > seen: break
-        time.sleep(0.1)
+        time.sleep(0.02)
     say(d2, "hello from the second agent")
     wait_for(d2, "another agent on this key hit it", 10)
-    for _ in range(20):                                    # the log line comes a moment before state.json
+    for _ in polls(2, 0.02):                                    # the log line comes a moment before state.json
         if json.load(open(d2 + "/state.json")).get("status") == "waiting (rate limited)": break
-        time.sleep(0.1)
+        time.sleep(0.02)
     check("[429] the cooldown is shared: the other agent waits without calling", served() - before == 1
           and json.load(open(d2 + "/state.json"))["status"] == "waiting (rate limited)", served() - before)
     wait_for(d1, "echo: ratelimit:6:header shared", 20); wait_for(d2, "echo: hello from the second agent", 20)
     check("[429] both carry on afterwards, still one blocked call", served() - before == 1, served() - before)
-    for p_ in (p1, p2): p_.send_signal(signal.SIGTERM); p_.wait(10)
+    for p_ in (p1, p2): p_.send_signal(signal.SIGTERM); p_.wait(STOP_TIMEOUT)
 
 
 
@@ -841,11 +919,11 @@ def sec_jobs():
     check("[jobs] a background job reports back when it finishes", True)
     say(d, 'call: bash {"command": "sleep 3; echo after-restart", "background": true}')
     wait_for(d, "Started background job #2", file="context.jsonl")
-    say(d, "/stop"); p.wait(10); time.sleep(4)
+    say(d, "/stop"); p.wait(STOP_TIMEOUT); time.sleep(4)
     p, _, d = start(h, aid)
     wait_for(d, "Background job #2 finished: exit 0", 15)
     check("[jobs] a job that finished while hobkin was stopped is reported after restart", "after-restart" in open(d + "/context.jsonl").read())
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -853,13 +931,13 @@ def sec_jobs():
 def sec_quiet_nudges():
     # nudges stay quiet while the agent has its own wake-up set (a reminder or a job)
     h = home("quiet", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
-             {"idle_prompt": "nag me", "idle_seconds": 2})
+             {"idle_prompt": "nag me", "idle_seconds": 1})
     os.makedirs(h + "/quiet1")
     due = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() + 7200))
     json.dump({"next_id": 2, "items": [{"id": 1, "message": "later", "due": due, "every": None, "set": due}]},
               open(h + "/quiet1/reminders.json", "w"))
     p, aid, d = start(h, "quiet1", HOBKIN_CHAT_QUIET="1")     # this test isn't about the pause during a chat
-    say(d, "run: echo quiet-check"); wait_for(d, "Done. Output was: quiet-check"); time.sleep(4)
+    say(d, "run: echo quiet-check"); wait_for(d, "Done. Output was: quiet-check"); time.sleep(2)
     texts = [b.get("text", "") for m in ctx(d) if m["role"] == "user" for b in m["content"]]
     check("[quiet] with a reminder set: no hot take, no wrap-up, no idle nag",
           not any("[hobkin: a task or an idea" in t or "wrap-up check" in t for t in texts)
@@ -867,7 +945,7 @@ def sec_quiet_nudges():
     os.remove(d + "/reminders.json")
     wait_for(d, "tidy> idle prompt", 10)
     check("[quiet] once nothing's scheduled, the idle nag is back", True)
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -880,9 +958,9 @@ def sec_announce():
     def tool(name, args, marker):                          # waits for a *new* occurrence of the marker
         seen = open(d + "/context.jsonl").read().count(marker)
         say(d, f"call: {name} " + json.dumps(args))
-        for _ in range(150):
+        for _ in polls(15, 0.02):
             if open(d + "/context.jsonl").read().count(marker) > seen: return
-            time.sleep(0.1)
+            time.sleep(0.02)
         raise AssertionError(f"no new {marker!r}: " + open(d + "/out").read()[-600:])
     say(d, "run: echo launch-rockets now"); wait_for(d, "this looks outward-facing (test rockets)", file="context.jsonl")
     check("[announce] not run until announced", "launch-rockets now\n" not in "".join(
@@ -905,17 +983,17 @@ def sec_announce():
     json.dump({"announce_delay": 60}, open(d + "/config.json", "w"))    # a long wait: only /approve can cut it short
     ups = open(d + "/out").read().count(" up: ")
     say(d, "/restart")
-    for _ in range(100):
+    for _ in polls(10, 0.02):
         if open(d + "/out").read().count(" up: ") > ups: break
-        time.sleep(0.1)
+        time.sleep(0.02)
     tool("bash", {"command": "echo launch-rockets thrice", "announced": "chat"}, "Announced. hobkin runs it for you at")
     say(d, "/approve"); wait_for(d, "approved 1 announced command")
-    for _ in range(200):
+    for _ in polls(20, 0.02):
         thrice = any("Background job" in json.dumps(m) and "launch-rockets thrice" in json.dumps(m) for m in ctx(d))
         if thrice: break
-        time.sleep(0.1)
+        time.sleep(0.02)
     check("[announce] /approve runs it now, without waiting out the delay", thrice, open(d + "/out").read()[-600:])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -929,11 +1007,11 @@ def sec_budget():
         say(d, word); wait_for(d, f"echo: {word}")
     say(d, "four"); wait_for(d, "today's budget ($1.0) is used up", 10, file="context.jsonl")
     say(d, "five"); wait_for(d, "daily budget used up", 10)
-    for _ in range(20):
+    for _ in polls(2, 0.02):
         if json.load(open(d + "/state.json")).get("status") == "paused (budget)": break
-        time.sleep(0.1)
+        time.sleep(0.02)
     check("[budget] a notice turn, then paused for the day", json.load(open(d + "/state.json")).get("status") == "paused (budget)")
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -950,9 +1028,9 @@ def sec_web():
     def tool(name, args, marker):                          # waits for a *new* occurrence of the marker
         seen = open(d + "/context.jsonl").read().count(marker)
         say(d, f"call: {name} " + json.dumps(args))
-        for _ in range(150):
+        for _ in polls(15, 0.02):
             if open(d + "/context.jsonl").read().count(marker) > seen: return last_results(d)["content"][0]["content"]
-            time.sleep(0.1)
+            time.sleep(0.02)
         raise AssertionError(f"no new {marker!r}: " + open(d + "/out").read()[-600:])
     page = tool("fetch_url", {"url": W + "/page"}, "Team Wiki: Deploys")
     check("[web] a page as text: title, links numbered, scripts gone", "# Deploys" in page and "the runbook [2]" in page
@@ -996,7 +1074,7 @@ def sec_web():
     check("[web] search: titles, real URLs (not DuckDuckGo redirects), snippets; ads skipped",
           "1. html.parser — Simple HTML and XHTML parser\n   https://docs.python.org/3/library/html.parser.html" in res
           and "2. Parsing HTML in Python\n   https://example.org/parsing" in res and "Buy parsers" not in res, res)
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
     h = home("web2", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
              {"idle_prompt": None, "web": {"search_url": W + "/ddg-blocked"}})
     p, aid, d = start(h)
@@ -1004,7 +1082,7 @@ def sec_web():
     check("[web] DuckDuckGo's bot check is reported plainly", True)
     res = tool("fetch_url", {"url": "https://127.0.0.1:48791/secret"}, "Couldn't fetch")
     check("[web] no certificate configured: the internal host refuses", True)
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -1050,24 +1128,24 @@ def sec_long_life():
     n_results = lambda: len([m for m in ctx(d) if m["role"] == "user" and any(b.get("type") == "tool_result" for b in m["content"])])
     before = n_results()
     say(d, 'call: read_file {"path": "$HOBKIN_BLOOPERS"}')
-    for _ in range(100):                                 # the second read's result (the log already has the first)
+    for _ in polls(20, 0.05):                                 # the second read's result (the log already has the first)
         if n_results() > before: break
-        time.sleep(0.2)
+        time.sleep(0.05)
     check("[limits] said once while it's over, not on every touch (no trimming to the line)",
           "Cut it back" not in last_results(d)["content"][0]["content"])
     open(d + "/BLOOPERS.md", "w").write("".join(f"- slip {i}\n" for i in range(40)))     # cut back
     before = n_results()
     say(d, 'call: read_file {"path": "$HOBKIN_BLOOPERS"}')
-    for _ in range(100):
+    for _ in polls(20, 0.05):
         if n_results() > before: break
-        time.sleep(0.2)
+        time.sleep(0.05)
     check("[limits] cut back under the limit: no nudge, and nothing comes back until it's past the limit again",
           "Cut it back" not in last_results(d)["content"][0]["content"] and "Cut it back" not in ctx(d)[0]["content"]
           and "BLOOPERS.md" not in json.dumps(json.load(open(d + "/state.json")).get("prune_nudged")), last_results(d)["content"][0]["content"][-300:])
     say(d, "run: echo $PPID > pid-before && echo /restart > $HOBKIN_DIR/in"); wait_for(d, "restarting")
-    for _ in range(100):
+    for _ in polls(10, 0.02):
         if open(d + "/out").read().count("up:") >= 2 and json.load(open(d + "/state.json")).get("status") == "idle": break
-        time.sleep(0.1)
+        time.sleep(0.02)
     texts = [b.get("text", "") for m in ctx(d) if m["role"] == "user" for b in m["content"]]
     check("[restart] /restart: same pid, fresh start, and the agent is told", p.poll() is None
           and json.load(open(d + "/state.json"))["pid"] == p.pid and any(t.startswith("[from hobkin: restarted as asked") for t in texts),
@@ -1075,19 +1153,19 @@ def sec_long_life():
     out = open(d + "/out").read()
     check("[restart] starts on the first model again (and falls back again)",
           out.count("up: m (fake-gone") == 2 and out.count("switching to n2") == 2, out[-800:])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
     os.makedirs(h + "/lonely"); json.dump({"fallback_models": []}, open(h + "/lonely/config.json", "w"))
     p, aid, d = start(h, "lonely")
     say(d, "anyone?"); wait_for(d, "model error, pausing")
-    for _ in range(50):
+    for _ in polls(5, 0.02):
         if "paused" in open(os.path.join(BASE, "alerts.txt")).read(): break
-        time.sleep(0.1)
+        time.sleep(0.02)
     check("[alert] no fallback left: the pause is announced", "hobkin lonely paused: model" in open(os.path.join(BASE, "alerts.txt")).read())
     say(d, "/model n2"); wait_for(d, "echo: anyone?", 30)
     out = open(d + "/out").read()
     check("[model] paused on a refused model, /model switches and it carries on, no other message needed",
           "on another model now: carrying on" in out and json.load(open(d + "/state.json"))["model"].startswith("n2"), out[-600:])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -1102,8 +1180,10 @@ def sec_limits():
     wait_for(d, "working within 100,000 (auto: the whole window); instructions about")
     urllib.request.urlopen("http://127.0.0.1:48705/set_ctx/60000").read()
     say(d, "/limits"); wait_for(d, "context window now 60000 (was 100000")
+    if not until(lambda: json.load(open(d + "/state.json")).get("context_tokens") == 60000, 5):
+        raise AssertionError("context window log arrived without the state write")  # the log precedes the state write
     check("[limits] /limits picks up a changed window", json.load(open(d + "/state.json"))["context_tokens"] == 60000)
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -1113,14 +1193,28 @@ def sec_setup():
     global hs, env, run, cfg, key_file, ctx_s1       # s1 and its home: the sections that need "setup" carry on with them
     hs = os.path.join(BASE, "setup")
     env = {**os.environ, "HOBKIN_HOME": hs}
-    run = lambda *a, **k: subprocess.run([sys.executable, HOB, *a], env=env, capture_output=True, text=True, timeout=60, **k)
+    def run(*a, **k):                           # no inherited TTY: a setup without a key must not prompt for one
+        if "input" not in k: k["input"] = ""
+        return subprocess.run([sys.executable, HOB, *a], env=env, capture_output=True, text=True, timeout=60, **k)
     r = run("models", "http://127.0.0.1:48702/v1", "sk-x")
     check("[setup] hobkin models lists an endpoint's models", "2 models at http://127.0.0.1:48702/v1" in r.stdout
           and re.search(r"^ +1 +fake +100k context$", r.stdout, re.M), r.stdout + r.stderr)
     r = run("http://127.0.0.1:48702/v1", "fakr", "sk-x", "--no-service", "--id", "s1")
     check("[setup] a model the endpoint doesn't offer is refused, with the close ones", r.returncode != 0
           and "doesn't offer 'fakr'. Close: fake" in r.stderr and not os.path.exists(hs + "/s1"), r.stderr)
-    r = run("http://127.0.0.1:48702/v1", "fake", "sk-secret", "--no-service", "--id", "s1", "--chat", input="hello setup\n")
+    chat = subprocess.Popen([sys.executable, HOB, "http://127.0.0.1:48702/v1", "fake", "sk-secret",
+                             "--no-service", "--id", "s1", "--chat"], env=env, stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    ready = until(lambda: os.path.exists(hs + "/s1/state.json") and
+                  json.load(open(hs + "/s1/state.json")).get("status") == "idle", 10)  # initial idle isn't a reply
+    if not ready:
+        chat.kill(); chat.wait(STOP_TIMEOUT)
+        raise AssertionError("setup agent didn't become idle before chat input")
+    try:
+        stdout, stderr = chat.communicate("hello setup\n", timeout=60)
+    except BaseException:
+        chat.kill(); chat.wait(STOP_TIMEOUT); raise
+    r = subprocess.CompletedProcess(chat.args, chat.returncode, stdout, stderr)
     cfg = json.load(open(hs + "/_shared/config.json"))
     key_file = cfg["models"]["fake"]["key_file"]
     check("[setup] configures the endpoint as the default, the key in a file only you can read",
@@ -1130,9 +1224,11 @@ def sec_setup():
     check("[setup] starts the agent and --chat talks to it", r.returncode == 0 and "s1> echo: hello setup" in r.stdout,
           r.stdout + r.stderr)
     run("send", "s1", "/guided on")        # the checks on s1 below are of guided mode's routine and live memory
-    for _ in range(50):
+    for _ in polls(5, 0.02):
         if json.load(open(hs + "/s1/state.json")).get("guided"): break
-        time.sleep(0.1)
+        time.sleep(0.02)
+    if not until(lambda: json.load(open(hs + "/s1/state.json")).get("status") == "idle", 15):
+        raise AssertionError("guided-mode agent didn't become idle")
     r = run("chat", "s1", input="/models\n")
     check("[setup] /models lists them in a chat, numbered, > in use, ★ configured", re.search(r"^ +\d+ >★ fake +100k context", r.stdout, re.M), r.stdout)
     r = run("chat", "s1", input="run: echo hidden-out-$((40+2))\n")
@@ -1230,9 +1326,9 @@ def sec_setup():
 def sec_greet():
     # Opening a chat asks the agent to say hello first
     run("send", "s1", "/hello /home/frank/projects/site")
-    for _ in range(50):
+    for _ in polls(10, 0.05):
         if "just opened a chat with you" in open(hs + "/s1/context.jsonl").read(): break
-        time.sleep(0.2)
+        time.sleep(0.05)
     c1 = open(hs + "/s1/context.jsonl").read()
     check("[chat] opening a chat asks the agent to introduce itself by name", "just opened a chat with you" in c1
           and "(you're s1)" in c1 and "command /hello" not in open(hs + "/s1/out").read()
@@ -1403,9 +1499,9 @@ def sec_librarian_moved():
 def sec_librarian_compaction():
     # Compaction hands the conversation to a librarian brownie, in the background, its report only logged
     run("chat", "s1", input="/compact\n")
-    for _ in range(150):
+    for _ in polls(30, 0.05):
         if "librarian (brownie #" in open(hs + "/s1/out").read(): break
-        time.sleep(0.2)
+        time.sleep(0.05)
     out = open(hs + "/s1/out").read()
     check("[lore] at compaction a librarian brownie gets the note, and reports to the log, not the agent",
           "librarian (brownie #" in out and not any("a brownie you sent reports back" in json.dumps(m) for m in ctx(hs + "/s1")),
@@ -1418,9 +1514,9 @@ def sec_lore_tidy():
     for i in range(10):
         lore.remember(f"tools/thing{i}", f"Thing {i} is used for job number {i} by the night shift.", overlap_ok=True)
     run("chat", "s1", input="anything new?\n")
-    for _ in range(150):
+    for _ in polls(30, 0.05):
         if "lore (brownie #" in open(hs + "/s1/out").read(): break
-        time.sleep(0.2)
+        time.sleep(0.05)
     import hobkin as hbt
     check("[lore] the tidy confirms, corrects or forgets old topics about hosts and tools with a quick look",
           "write it again unchanged" in hbt.LORE_TIDY and "Old topics" in hbt.LORE_TIDY, hbt.LORE_TIDY[-500:])
@@ -1508,9 +1604,9 @@ def sec_board_join_running():
     r = run("http://127.0.0.1:48702/v1", "fake", "--no-service", "--id", "s3")
     ups = open(hs + "/s3/out").read().count(" up: ")
     r = run("--hearthboard", "http://127.0.0.1:48790/board", "hb-good", "--id", "s3")
-    for _ in range(100):
+    for _ in polls(20, 0.05):
         if "You're now a worker on the hearthboard" in open(hs + "/s3/context.jsonl").read(): break
-        time.sleep(0.2)
+        time.sleep(0.05)
     c3 = open(hs + "/s3/context.jsonl").read()
     check("[hearthboard] an agent you already have joins: restarted in place, conversation kept, and told",
           r.returncode == 0 and "an agent you already have (running)" in r.stdout and "restarted" in r.stdout
@@ -1532,9 +1628,9 @@ def sec_board_projects():
           r.returncode == 0 and s4.get("projects") == ["records"] and "project=records" in s4["wake"]["url"]
           and open(hs + "/_shared/config.json").read() == shared_before, r.stdout + r.stderr + json.dumps(s4))
     told = lambda: "".join(json.dumps(m["content"], ensure_ascii=False) for m in ctx(hs + "/s4"))
-    for _ in range(100):
+    for _ in polls(20, 0.05):
         if 'File the records' in told(): break
-        time.sleep(0.2)
+        time.sleep(0.05)
     waits = json.loads(urllib.request.urlopen("http://127.0.0.1:48790/board/waits").read())
     check("[hearthboard] the board wait asks for its projects, and the wake names the ticket's project",
           any("project=records" in w for w in waits) and 'File the records' in told()
@@ -1554,12 +1650,12 @@ def sec_board_projects():
           open(hs + "/s4/skills/hearthboard/SKILL.md").read() == "---\nname: hearthboard\ndescription: Work with the board\n---\n# Board skill\n")
     run("send", "s4", "/stop")
     run("send", "worker-7", "/stop")
-    for _ in range(50):
+    for _ in polls(10, 0.05):
         if json.load(open(ad + "/state.json")).get("status") == "stopped": break
-        time.sleep(0.2)
-    for _ in range(50):
+        time.sleep(0.05)
+    for _ in polls(10, 0.05):
         if json.load(open(hs + "/s1/state.json")).get("status") == "stopped": break
-        time.sleep(0.2)
+        time.sleep(0.05)
 
 
 
@@ -1581,9 +1677,9 @@ def sec_safe_mode():
         def bash(cmd, marker):                            # waits for the marker in the command's output
             seen = open(d + "/out").read().count("\n    " + marker)
             say(d, "run: " + cmd)
-            for _ in range(100):
+            for _ in polls(10, 0.02):
                 if open(d + "/out").read().count("\n    " + marker) > seen: break
-                time.sleep(0.1)
+                time.sleep(0.02)
             return open(d + "/out").read().rsplit("$> " + cmd, 1)[-1]
         outside = os.path.join(BASE, "safe-outside.txt")
         bash("echo in > inside.txt; echo out > " + outside + "; echo cfg >> $HOBKIN_DIR/config.json; echo mem >> $HOBKIN_MEMORY; echo done-1", "done-1")
@@ -1602,7 +1698,7 @@ def sec_safe_mode():
         check("[safe] the agent is told how to work: read, then scripts for a human that log what they find",
               "write it as a script for a human" in open(d + "/context.jsonl").read()
               and "read the log in `for-review/logs/` yourself" in open(d + "/context.jsonl").read())
-        p.send_signal(signal.SIGTERM); p.wait(10)
+        p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -1624,7 +1720,7 @@ def sec_inbox_front_desk():
           and "FRONT DESK: still on it, re: is the build done?" in posted[0]["body"] and posted[0]["auth"] == "Bearer tok-9", posted)
     check("[inbox] the worker hears it", "frank wrote in chat (frank) and you answered straight away, posted there"
           in open(d + "/context.jsonl").read())
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -1646,9 +1742,9 @@ def sec_inbox_deliver():
     p, aid, d = start(h, "hb")
     wait_for(d, "echo: is the build done?", 20)
     seen2 = lambda: json.loads(urllib.request.urlopen(B2 + "/seen").read())
-    for _ in range(50):
+    for _ in polls(10, 0.05):
         if seen2()["posted"]: break
-        time.sleep(0.2)
+        time.sleep(0.05)
     got = seen2()
     check("[board] its chat comes in at once and the agent's reply is posted to that conversation",
           [x["path"] for x in got["posted"]] == ["/hb2/api/chat/7/messages"] and got["posted"][0]["body"].startswith(
@@ -1668,10 +1764,10 @@ def sec_inbox_deliver():
     posted = [x["body"] for x in seen2()["posted"]]
     check("[board] mid-command, the front desk answers it and posts that", any(b.startswith("FRONT DESK: still on it, re: "
           "and the tests?") for b in posted) and "frank wrote in the board's chat (frank)" in open(d + "/context.jsonl").read(), posted)
-    for _ in range(50):
+    for _ in polls(10, 0.05):
         lines = [l for x in seen2()["live"] for l in x["body"]["lines"]]
         if any("echo: is the build done?" in l for l in lines): break
-        time.sleep(0.2)
+        time.sleep(0.05)
     live = seen2()["live"]
     lines = [l for x in live for l in x["body"]["lines"]]
     check("[live] what it says goes to the live feed as chat shows it: messages and replies, no tool calls",
@@ -1680,7 +1776,7 @@ def sec_inbox_deliver():
           and "status" in live[-1]["body"], lines[-8:])
     check("[live] secrets never go out in it", not any("tok-live-123456" in l for l in lines)
           and any("<secret>" in l for l in lines), [l for l in lines if "token" in l])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -1700,7 +1796,7 @@ def sec_board_old_setup():
           "joined its board with an older hobkin" in open(d + "/out").read()
           and "hobkin --hearthboard http://127.0.0.1:48790/board TOKEN --id old" in open(d + "/out").read(),
           open(d + "/out").read()[-600:])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -1713,9 +1809,9 @@ def sec_heartbeat():
     p = subprocess.Popen([sys.executable, HOB, "beat1"], env={**os.environ, "HOBKIN_HOME": h, "TESTKEY": "test-key"},
                          stdout=open(log, "w"), stderr=subprocess.STDOUT); procs.append(p)
     d = os.path.join(h, "beat1")
-    for _ in range(50):
+    for _ in polls(5, 0.02):
         if os.path.exists(d + "/out") and "up:" in open(d + "/out").read(): break
-        time.sleep(0.1)
+        time.sleep(0.02)
     beats = lambda: [l for l in open(log).read().splitlines() if "hobkin beat1 active:" in l]
     time.sleep(3)
     check("[heartbeat] silent while only a message can wake it", beats() == [], beats())
@@ -1726,7 +1822,7 @@ def sec_heartbeat():
     check("[heartbeat] 'on duty' with a reminder coming", any("on duty, next check in" in l and "(reminder #1)" in l for l in beats()), beats()[-3:])
     say(d, "/pause"); time.sleep(1.5); n = len(beats()); time.sleep(3)
     check("[heartbeat] silent when paused", len(beats()) == n, beats()[-3:])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -1757,22 +1853,22 @@ def sec_break_glass():
     check("[glass] hobkin's timeline: commands, what it said, what it was told",
           "echo git push origin main" in timeline() and "said:" in timeline() and "told: [message from" in timeline(), timeline()[-800:])
     glass("db down", "--for", "2h")
-    for _ in range(50):
+    for _ in polls(10, 0.05):
         if "(extension 1)" in alerts(): break
-        time.sleep(0.2)
+        time.sleep(0.05)
     g = json.load(open(d + "/config.json"))["break_glass"]
     check("[glass] an extension is counted, attributed and alerted", g.get("extensions") == 1 and g.get("extended_by")
           and "(extension 1)" in alerts(), (g, alerts()))
     g["until"] += 3600; json.dump({**json.load(open(d + "/config.json")), "break_glass": g}, open(d + "/config.json", "w"))
     n = ups(); say(d, "/restart")
-    for _ in range(100):
+    for _ in polls(20, 0.05):
         if ups() > n and "outside `hobkin breakglass`" in alerts(): break
-        time.sleep(0.2)
+        time.sleep(0.05)
     check("[glass] an edit of config.json's end time is alerted too", "outside `hobkin breakglass`" in alerts(), alerts())
     r = glass("--off"); wait_for(d, "break-glass mode has ended", 20, file="context.jsonl")
-    for _ in range(50):
+    for _ in polls(5, 0.02):
         if "break_glass" not in json.load(open(d + "/state.json")): break
-        time.sleep(0.1)
+        time.sleep(0.02)
     check("[glass] --off: timeline line, alert, summary asked (with MEMORY.md), state cleared",
           "ended (switched off)" in timeline() and "OFF (switched off)" in alerts()
           and "MEMORY.md" in json.dumps([m for m in ctx(d) if "break-glass mode has ended" in json.dumps(m)][0])
@@ -1798,18 +1894,18 @@ def sec_break_glass():
     glass("disk full", "--for", "2h"); g = json.load(open(d + "/config.json"))["break_glass"]
     check("[salvage] a reason given makes it an ordinary incident", g["reason"] == "disk full" and "salvage" not in g, g)
     r = glass("disk full", "--for", "2h", "--chore", os.path.join(HERE, "chores", "demo"), "--set", "folder=" + BASE)
-    for _ in range(100):
+    for _ in polls(20, 0.05):
         if "## Your playbook" in ctx(d)[0]["content"]: break
-        time.sleep(0.2)
+        time.sleep(0.05)
     g = json.load(open(d + "/config.json"))["break_glass"]
     check("[glass] --chore: the chore is given, and named as the incident's playbook",
           g.get("playbook") == "demo" and "follow your **demo** chore" in ctx(d)[0]["content"]
           and "demo" in json.load(open(d + "/config.json"))["chores"], r.stdout + r.stderr)
     n = alerts().count("OFF (switched off)"); glass("--off")
-    for _ in range(100):
+    for _ in polls(20, 0.05):
         if alerts().count("OFF (switched off)") > n: break
-        time.sleep(0.2)
-    p.send_signal(signal.SIGTERM); p.wait(10)
+        time.sleep(0.05)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
     # a command that rewrites an agent's config.json stops on a broken one, and leaves it as it was
     os.makedirs(h + "/broken"); open(h + "/broken/config.json", "w").write('{"safe_mode": true,')
@@ -1834,7 +1930,7 @@ def sec_break_glass_budget():
     subprocess.run([sys.executable, HOB, "breakglass", aid, "--off"], env=genv, capture_output=True, timeout=150)
     say(d, "after"); wait_for(d, "echo: after", 20)
     check("[glass budget] and afterwards it isn't paused for it", "daily budget used up" not in open(d + "/out").read())
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -1861,7 +1957,7 @@ def sec_own_tools():
     check("[own tools] the ones that can't be offered are listed with why", "tools/broken: not offered: tool.json isn't valid JSON" in sysp
           and "tools/bash: not offered: that's the name of a built-in tool" in sysp
           and "tools/hold: not offered: that's the name of a built-in tool" in sysp and "tools/noexec: not offered: it has no executable `run`" in sysp, sysp[-900:])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -1876,7 +1972,7 @@ def sec_stash_file():
     open(d + "/work/salvaged.bin", "wb").write(b"x" * (3 * 1024 * 1024))
     say(d, "run: python3 $HOBKIN_SELF stash $HOBKIN_ID $HOBKIN_WORK/out --keep-running --max-mb 2 && ls $HOBKIN_WORK/out/$HOBKIN_ID")
     wait_for(d, "Done. Output was")
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
     import tarfile
     bundles = [n for n in os.listdir(d + "/work/out/" + aid) if n.endswith(".tar.gz")]
     check("[stash] an agent stashes itself with $HOBKIN_SELF (into a folder)", len(bundles) == 1, os.listdir(d + "/work/out"))
@@ -1950,12 +2046,12 @@ def sec_shared_incident():
           json.dumps(last_results(df))[:600])
     n = open(df + "/out").read().count("Done. Output was")
     say(df, "run: echo restart postgres > restarted.txt")
-    for _ in range(100):
+    for _ in polls(10, 0.02):
         if open(df + "/out").read().count("Done. Output was") > n: break
-        time.sleep(0.1)
-    for _ in range(50):
+        time.sleep(0.02)
+    for _ in polls(5, 0.02):
         if os.path.exists(df + "/work/restarted.txt") and "overrode saver's hold #1" in read_or_empty(alerts_file): break
-        time.sleep(0.1)
+        time.sleep(0.02)
     check("[team] the same command again goes through, alerted and on the record",
           os.path.exists(df + "/work/restarted.txt") and "overrode saver's hold #1" in read_or_empty(alerts_file), read_or_empty(alerts_file))
     wait_for(df, "Done. Output was: [exit code 0", file="out")     # the override's command has finished (no front desk)
@@ -1971,14 +2067,14 @@ def sec_shared_incident():
     check("[watch] risky() guesses from the command line", hbk.risky("sudo systemctl restart nginx") == ["privileged", "service change"]
           and hbk.risky("aws s3 cp dump.sql s3://b/") == ["leaves the machine"] and hbk.risky("ls -la > /dev/null") == [])
     hob_("breakglass", "saver", "--off")
-    for _ in range(100):
+    for _ in polls(20, 0.05):
         if json.load(open(os.path.join(h, "_incidents", gf["incident"], "holds.json"))) == []: break
-        time.sleep(0.2)
+        time.sleep(0.05)
     check("[team] its holds are released when it's over",
           json.load(open(os.path.join(h, "_incidents", gf["incident"], "holds.json"))) == [])
     r = hob_("watch", "--once")
     check("[watch] with no one named: whoever is in break-glass mode", "fixer" in r.stdout and " SALVAGE " not in r.stdout, r.stdout)
-    pf.send_signal(signal.SIGTERM); ps.send_signal(signal.SIGTERM); pf.wait(10); ps.wait(10)
+    pf.send_signal(signal.SIGTERM); ps.send_signal(signal.SIGTERM); pf.wait(STOP_TIMEOUT); ps.wait(STOP_TIMEOUT)
 
 
 
@@ -2001,7 +2097,7 @@ def sec_max_tokens():
               body.get("max_tokens") == want
               and (not top or "max_output_tokens at the top level isn't used" in open(d + "/out").read()),
               {k: v for k, v in body.items() if k != "messages" and k != "tools" and k != "system"})
-        p.send_signal(signal.SIGTERM); p.wait(10)
+        p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -2062,7 +2158,7 @@ def sec_replies():
     wait_for(d, "operator> hello world")
     check("[chat] a reply landing mid-line leaves what you typed intact", "operator> hello world" in open(d + "/out").read())
     os.write(fd, b"\x04"); os.waitpid(pid, 0)
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -2078,7 +2174,7 @@ def sec_model_while_limited():
     t0 = time.time(); say(d, "/model n"); wait_for(d, "echo: ratelimit@48706:120:header now", 20)
     check("[commands] /model during a rate-limit wait switches now", time.time() - t0 < 15
           and json.load(open(d + "/state.json"))["model"].startswith("n "), open(d + "/out").read()[-500:])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -2100,7 +2196,7 @@ def sec_chat_several():
     check("[purge] refuses a folder that holds anything else", r.returncode != 0 and "my-notes.txt" in r.stderr and os.path.isdir(h + "/alpha"), r.stderr)
     os.remove(h + "/my-notes.txt")
     r = subprocess.run([sys.executable, HOB, "purge", "--yes"], env=penv, capture_output=True, text=True, timeout=60)
-    p1.wait(10); p2.wait(10)
+    p1.wait(STOP_TIMEOUT); p2.wait(STOP_TIMEOUT)
     check("[purge] stops the running agents and deletes the folder", not os.path.exists(h) and "alpha: stopped" in r.stdout
           and "beta: stopped" in r.stdout and p1.returncode is not None and p2.returncode is not None, r.stdout + r.stderr)
 
@@ -2118,22 +2214,22 @@ def sec_notify():
     check("[notify] offered only when alert_command is set", "notify" in [t["name"] for t in body["tools"]])
     def notifies(): return read_or_empty(notify_log).count("hobkin ")
     say(d, 'call: notify {"message": "disk almost full on web-1"}')
-    for _ in range(100):
+    for _ in polls(10, 0.02):
         if notifies() >= 1: break
-        time.sleep(0.1)
+        time.sleep(0.02)
     check("[notify] goes through the alert channel, tagged with the agent",
           f"hobkin {aid}: disk almost full on web-1" in read_or_empty(notify_log))
     say(d, 'call: notify {"message": "over the cap"}'); wait_for(d, "the cap", 20, file="context.jsonl")
     time.sleep(1)
     check("[notify] the per-hour cap holds extra notifications back", notifies() == 1
           and "over the cap" not in read_or_empty(notify_log))
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
     h2 = home("nonotify", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"}, {"idle_prompt": None})
     p2, a2, d2 = start(h2)
     say(d2, "hi"); wait_for(d2, "echo: hi")
     body2 = [json.loads(l)["body"] for l in open(LOG) if '"path"' in l and a2 in l][-1]
     check("[notify] no alert_command: no notify tool", "notify" not in [t["name"] for t in body2["tools"]])
-    p2.send_signal(signal.SIGTERM); p2.wait(10)
+    p2.send_signal(signal.SIGTERM); p2.wait(STOP_TIMEOUT)
 
 
 
@@ -2170,9 +2266,9 @@ def sec_host():
     check("[host] the agent's own memory stays here", "web-1" in open(d + "/MEMORY.md").read()
           and not os.path.exists(os.path.join(remote_home, "MEMORY.md")))
     say(d, 'call: bash {"command": "sleep 1; echo job-done > ../job.txt", "background": true}')
-    for _ in range(100):
+    for _ in polls(10, 0.02):
         if os.path.exists(rwork + "/job.txt"): break
-        time.sleep(0.1)
+        time.sleep(0.02)
     check("[host] background jobs run there too", read_or_empty(rwork + "/job.txt") == "job-done\n")
     os.makedirs(rwork + "/tools/greet")
     json.dump({"description": "Say hi", "input_schema": {"type": "object", "properties": {"who": {"type": "string"}}}},
@@ -2184,14 +2280,14 @@ def sec_host():
     sysp = ctx(d)[0]["content"]
     check("[host] its instructions say where it works, and that memory stays here",
           "# Where you work: web-1" in sysp and rwork in sysp, sysp[-900:])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
     # a host that's down: the agent starts anyway, and its commands say why
     h2 = home("hostdown", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
               {"idle_prompt": None, "host": "down", "ssh": fake_ssh})
     p, aid, d = start(h2, FAKE_SSH_HOME=remote_home)
     say(d, "run: uptime"); wait_for(d, "=> (on down: ssh: connect to host down port 22: Connection refused)")
     check("[host] unreachable: it still starts, and each command says what ssh said", "can't reach down yet" in open(d + "/out").read())
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
     # safe mode can't sandbox another machine: it won't start until the remote account is named as the limit
     h3 = home("hostsafe", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
               {"idle_prompt": None, "host": "web-1", "ssh": fake_ssh, "safe_mode": True})
@@ -2201,7 +2297,7 @@ def sec_host():
     cfgp = os.path.join(h3, "_shared", "config.json"); c = json.load(open(cfgp)); c["safe_mode"] = {"remote_account": True}; json.dump(c, open(cfgp, "w"))
     p, aid, d = start(h3, "y", FAKE_SSH_HOME=remote_home)
     check("[host] ...and does once its account is named as the limit", "that account's own permissions" in open(d + "/out").read())
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -2215,10 +2311,10 @@ def sec_sessions():
     def sess(args, marker):                       # one call: wait for its result, then for the agent to be idle again
         n = read_or_empty(d + "/context.jsonl").count('"tool_use_id"')
         say(d, "call: session " + json.dumps(args))
-        for _ in range(300):
+        for _ in polls(30, 0.02):
             if read_or_empty(d + "/context.jsonl").count('"tool_use_id"') > n \
                     and json.load(open(d + "/state.json")).get("status") == "idle": break
-            time.sleep(0.1)
+            time.sleep(0.02)
         return json.dumps(last_results(d))
     r = sess({"action": "start", "command": "python3 -q -i", "until": ">>> $"}, "Session #1 started")
     check("[session] start: it runs, its prompt comes back", ">>> " in r and "still running" in r, r[:300])
@@ -2239,7 +2335,7 @@ def sec_sessions():
     check("[session] closed and ended ones are gone", "No session #1" in r)
     sess({"action": "start", "command": "sleep 300"}, "Session #1 started")
     pid = int(subprocess.run(["pgrep", "-f", "^sleep 300$"], capture_output=True, text=True).stdout.split()[0])
-    p.send_signal(signal.SIGTERM); p.wait(10); time.sleep(0.5)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT); time.sleep(0.5)
     check("[session] sessions end when hobkin stops", not os.path.exists(f"/proc/{pid}") or
           open(f"/proc/{pid}/stat").read().split()[2] == "Z")
     # ...and on a host, over ssh with a terminal there; secrets reach it, never on a command line or in its output
@@ -2253,7 +2349,7 @@ def sec_sessions():
     check("[session] on a host: it runs there, with our secrets, and leaves no env file behind",
           f"{rhome} pssst" in r and not [f for f in os.listdir(os.path.join(rhome, "hobkin-work", "rem", ".hobkin-shell")) if f.startswith("session-env")],
           r[:300])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -2313,7 +2409,7 @@ def sec_brownies():
     until(lambda: "no model 'nope'" in json.dumps(last_results(d)), 20)
     check("[brownie] an unknown model lists the models and where their limits stand",
           all(w in json.dumps(last_results(d)) for w in ("everyday", "fake via", "limited until")), json.dumps(last_results(d))[:500])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -2326,10 +2422,10 @@ def sec_subgoals():
     def goal(args, marker):
         n = read_or_empty(d + "/context.jsonl").count('"tool_use_id"')
         say(d, "call: goal " + json.dumps(args))
-        for _ in range(150):
+        for _ in polls(15, 0.02):
             if read_or_empty(d + "/context.jsonl").count('"tool_use_id"') > n \
                     and json.load(open(d + "/state.json")).get("status") == "idle": break
-            time.sleep(0.1)
+            time.sleep(0.02)
         r = json.dumps(last_results(d))
         assert marker in r, r[:500]
         return r
@@ -2352,7 +2448,7 @@ def sec_subgoals():
     check("[goal] revise reshapes the steps, keeping what's done and the sub-goal's place",
           g["steps"] == ["gather data", "write it", "proofread it"] and g["done"] == [1] and g["subs"][0]["before"] == 2, g)
     r = goal({"revise": {"drop": [1]}}, "Done steps stay done")
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -2442,9 +2538,9 @@ def sec_chores():
     check("[pack] a pack that fails to load is skipped, with a warning", "the broken pack didn't load" in r.stderr, r.stderr)
     subprocess.run([sys.executable, HOB, "send", "pk", "/stop"], env=cenv, timeout=30)
     subprocess.run([sys.executable, HOB, "send", "sw", "/stop"], env=cenv, timeout=30)
-    for _ in range(50):
+    for _ in polls(10, 0.05):
         if not hbk.is_running(d): break
-        time.sleep(0.2)
+        time.sleep(0.05)
 
 
 @section("safe-mode-data")
@@ -2465,7 +2561,7 @@ def sec_safe_mode_data():
         check("[safe] a write folder is writable, everywhere else still isn't", os.path.exists(os.path.join(yard, "swept.txt"))
               and not os.path.exists(out_of_bounds) and "Also writable: " + os.path.realpath(yard) in open(d + "/out").read(),
               open(d + "/out").read()[-600:])
-        p.send_signal(signal.SIGTERM); p.wait(10)
+        p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
         h = home("safebad", {"api": "anthropic", "base_url": "http://127.0.0.1:48701", "model": "fake", "key_env": "TESTKEY"},
                  {"idle_prompt": None, "safe_mode": {"write": ["~/.config"]}})
         r = subprocess.run([sys.executable, HOB, "bad"], env={**os.environ, "HOBKIN_HOME": h, "TESTKEY": "test-key"},
@@ -2508,7 +2604,7 @@ def sec_services():
             p, aid, d2 = start(h, "svc2")
             r = hob("service", "add", "svc2")
             check("[service] refuses an agent already running outside systemd", r.returncode != 0 and "already running outside systemd" in r.stderr, r.stderr)
-            p.send_signal(signal.SIGTERM); p.wait(10)
+            p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
         finally:
             hob("service", "remove", "svc1")
             for t in template:
@@ -2536,14 +2632,14 @@ def sec_model_two_services():
           e1.get("base_url") == "http://localhost:48702/v1" and e2.get("base_url") == "http://127.0.0.1:48702/v1"
           and acfg().get("model") == "fake-costly@127.0.0.1", acfg())
     say(d, "/model fake-costly@localhost")
-    for _ in range(100):                                 # (the log already says this from the first switch)
+    for _ in polls(20, 0.05):                                 # (the log already says this from the first switch)
         if acfg().get("model") == "fake-costly": break
-        time.sleep(0.2)
+        time.sleep(0.05)
     check("[model] NAME@SERVICE works too, and an entry on the same service is reused, not duplicated",
           acfg().get("model") == "fake-costly" and len([n for n in acfg()["models"] if n.startswith("fake-costly")]) == 2, acfg())
     say(d, "/model fake @nowhere"); wait_for(d, "no service matches 'nowhere'", 20)
     check("[model] a service that matches nothing says what there is", "localhost:48702" in open(d + "/out").read().split("no service matches")[-1])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 @section("model-404")
@@ -2562,7 +2658,7 @@ def sec_model_404():
     check("[model] a 404 from the OpenAI-style endpoint: the Anthropic style on the same host is tried, and used",
           ok and "doesn't know fake-messages-only (404), so trying the Anthropic style" in out
           and json.load(open(d + "/config.json"))["models"][json.load(open(d + "/config.json"))["model"]]["api"] == "anthropic", out[-800:])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -2589,7 +2685,7 @@ def sec_drive():
         check(f"[drive] {api}: /drive on pushes it through every step, each push requiring a tool call, then turns itself off",
               ok and not st["goal"]["open"] and st["goal"]["done"] == [1, 2, 3] and st["drive"]["on"] is False and forced == 3,
               (forced, st.get("goal"), st.get("drive"), open(d + "/out").read()[-800:]))
-        p.send_signal(signal.SIGTERM); p.wait(10)
+        p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
     # "drive": true on the model: no command needed; the cap stops a hopeless one, and says so
     base = "http://127.0.0.1:48701"
     h = home("drive-cap", {"api": "anthropic", "base_url": base, "model": "fake", "key_env": "TESTKEY", "drive": True},
@@ -2599,7 +2695,7 @@ def sec_drive():
     ok = until(lambda: "drive: pushed 2 times and the goal still isn't done" in open(d + "/out").read())
     check("[drive] a model with \"drive\": true in its config is driven with no command; the cap stops it, and says so",
           ok and st_of(d)["goal"]["done"] == [1, 2] and st_of(d)["goal"]["open"], (st_of(d).get("goal"), open(d + "/out").read()[-600:]))
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
     # an API that won't take "a tool call is required": noticed once, remembered for that model, pushed on without it
     h = home("drive-noforce", {"api": "openai", "base_url": "http://127.0.0.1:48702/v1", "model": "fake-noforce",
                                "key_env": "TESTKEY", "drive": True}, {"idle_prompt": None, "drive_max_pushes": 3})
@@ -2610,7 +2706,7 @@ def sec_drive():
     check("[drive] an API that refuses a required tool call: said once, remembered, and drive pushes on without it",
           ok and out.count("refused a required tool call") == 1 and "fake-noforce" in (st_of(d).get("no_forced_tool") or ""),
           out[-700:])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
     # waiting: the agent says it's waiting on someone, and isn't pushed until a message comes in
     h = home("drive-wait", {"api": "anthropic", "base_url": base, "model": "fake", "key_env": "TESTKEY", "drive": True},
              {"idle_prompt": None, "drive_max_pushes": 1})
@@ -2637,7 +2733,7 @@ def sec_drive():
     r = subprocess.run([sys.executable, HOB, "chat", aid], input="/status\n", env={**os.environ, "HOBKIN_HOME": h},
                        capture_output=True, text=True, timeout=30)
     check("[drive] /status says whether it's driving, and why", "drive: on" in r.stdout and "the model's config" in r.stdout, r.stdout[-400:])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -2658,14 +2754,14 @@ def sec_free_mode():
     check("[free] /guided on brings the routine (and how to drop it), and lasts", "The routine for every task" in sp
           and "/guided off" in sp and json.load(open(d + "/state.json")).get("guided") is True)
     say(d, "/guided off"); until(lambda: "guided mode off" in outt(d))
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
     p, a, d = start(free_home("lazy"))
     say(d, "lazy-goal: 6")
     for i in range(5):
         time.sleep(3); say(d, f"go on {i}")
     until(lambda: "If you'd work better with rails" in ctxt(d), 20)
     check("[free] signs of struggle bring a one-time offer of guided mode", ctxt(d).count("If you'd work better with rails") == 1)
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
     p, a, d = start(free_home("shed", 48761))
     say(d, "keep this: the vault key is in the hollow oak"); until(lambda: "echo:" in outt(d))
     for i in range(14):
@@ -2676,7 +2772,7 @@ def sec_free_mode():
     check("[shed] a full context makes room by shedding old output, the conversation kept word for word",
           "made room" in outt(d) and "hollow oak" in ctxt(d) and "[output shed to make room" in ctxt(d)
           and "compacted; note" not in outt(d) and os.listdir(d + "/archive"), outt(d)[-500:])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
     p, a, d = start(free_home("fork"))
     say(d, 'call: brownie {"task": "try the other approach", "fork": true}')
     ok = until(lambda: "reports back" in ctxt(d), 60)
@@ -2684,16 +2780,16 @@ def sec_free_mode():
     fc = read_or_empty(fdir + "/context.jsonl")
     check("[fork] a fork starts from the parent's conversation, works its task, and reports back",
           ok and "try the other approach" in fc and "you're a fork of" in fc and "its log is" in ctxt(d), outt(d)[-400:])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
     p, a, d = start(free_home("gap")); say(d, "hello"); until(lambda: "echo:" in outt(d))
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
     st = json.load(open(d + "/state.json")); st["last_step"] = time.time() - 9 * 3600; json.dump(st, open(d + "/state.json", "w"))
     p, a, d = start(os.path.dirname(d), a)
     until(lambda: outt(d).count(" up: ") >= 2, 20); time.sleep(0.5)       # (the restarted one, listening)
     say(d, "morning!"); until(lambda: "morning" in ctxt(d)); time.sleep(1); say(d, "again"); until(lambda: "again" in ctxt(d)); time.sleep(1)
     check("[gap] after 8 hours away, the first message says to check open items; once",
           ctxt(d).count("Before you lean on the open items") == 1, ctxt(d)[-500:])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 @section("buckets")
@@ -2716,7 +2812,7 @@ def sec_buckets():
     time.sleep(3); say(d, "ratelimit@48765:15:none third")
     check("[bucket] when that one runs out, back to the first, refilled meanwhile",
           until(lambda: outt(d).count("Switched to") >= 2, 25), outt(d)[-600:])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
     hb.SHARED = os.path.join(BASE, "live"); os.makedirs(hb.SHARED, exist_ok=True)
     lm = hb.Model("a", {"api": "anthropic", "base_url": "http://x", "model": "m1"})
     lm.note_live({"anthropic-ratelimit-requests-remaining": "212", "anthropic-ratelimit-requests-limit": "300"})
@@ -2753,7 +2849,7 @@ def sec_buckets():
         typed = f"pane> {pane}> print(1+1)"                    # (the operator's message, quoting it, is talk)
         check("[pane] chat leaves pane calls out until you ask for tools", typed not in view
               and typed in "\n".join(hb.chat_view(read_or_empty(os.path.join(d, "out")).splitlines(), "\0", 2, {})), "\n".join(hb.chat_view(read_or_empty(os.path.join(d, "out")).splitlines(), "\0", 3, {}))[-900:])
-        p.send_signal(signal.SIGTERM); p.wait(10)
+        p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
         subprocess.run(["tmux", "kill-session", "-t", "hobkin-test-pane"])
 
 
@@ -2770,7 +2866,7 @@ def sec_aliases():
     check("[aliases] an alias in config runs in its place (python3 is the python it names), with its own words first",
           until(lambda: "ver " in ctxt(d) and "hello there again" in ctxt(d), 30) and other in ctxt(d).split("ver ")[-1][:200],
           ctxt(d)[-400:])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 @section("friction")
@@ -2803,7 +2899,7 @@ def sec_friction():
           and "what they're good for" not in open(os.path.dirname(d) + "/_shared/AGENTS.md").read())
     say(d, "/status"); wait_for(d, "context:")
     check("[status] /status reads as words", "drive: off" in outt(d), outt(d)[-300:])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 @section("helpers")
@@ -2870,7 +2966,7 @@ def sec_helpers():
     say(d, "/feature"); until(lambda: "features (/feature NAME on|off)" in outt(d), 10)
     check("[feature] /feature lists the helpers and where each stands",
           re.search(r"checks\s+off", outt(d)) and re.search(r"learn\s+off", outt(d)) and re.search(r"mcp\s+on", outt(d)), outt(d)[-500:])
-    p.send_signal(signal.SIGTERM); p.wait(10)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 @section("mcp", apis=False)
@@ -2961,18 +3057,40 @@ ap = argparse.ArgumentParser(description="hobkin's end-to-end tests (see the doc
 ap.add_argument("--only", action="append", default=[], metavar="WORD",
                 help="run the sections whose name or check tags contain WORD (and what they need); repeat, or WORD,WORD")
 ap.add_argument("--list", action="store_true", help="list the sections, their check tags and what they need, and exit")
+ap.add_argument("--plan", action="store_true", help="print the selected sections and dependencies as JSON, and exit")
+ap.add_argument("--jobs", type=int, default=int(os.environ.get("HOBKIN_TEST_JOBS", min(6, os.cpu_count() or 2))),
+                help="parallel dependency components (1–16, default: up to 6; 1 is the original sequential runner)")
+ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+ap.add_argument("--sections", help=argparse.SUPPRESS)       # exact comma-separated names from parallel_runner
 args = ap.parse_args()
 words = [w.strip().lower() for a in args.only for w in a.split(",") if w.strip()]
 if args.list:
     for s in SECTIONS:
         print(f"{s.name:22} {' '.join(s.tags)}" + (f"   (needs {', '.join(s.needs)})" if s.needs else ""))
     shutil.rmtree(BASE, ignore_errors=True); sys.exit(0)
-chosen = chosen_sections(words)
-if not chosen:
-    print(f"no section matches {', '.join(words)} (--list shows them)", file=sys.stderr)
-    shutil.rmtree(BASE, ignore_errors=True); sys.exit(2)
 try:
-    run_sections(chosen, not words)
+    chosen = chosen_exact(args.sections.split(",")) if args.sections else chosen_sections(words)
+except ValueError as e:
+    print(str(e), file=sys.stderr)
+    shutil.rmtree(BASE, ignore_errors=True); sys.exit(2)
+if not chosen:
+    print(f"no section matches {', '.join(words) or args.sections} (--list shows them)", file=sys.stderr)
+    shutil.rmtree(BASE, ignore_errors=True); sys.exit(2)
+if args.plan:
+    print(json.dumps([{"name": s.name, "needs": s.needs, "tags": s.tags, "apis": s.apis, "final": s.final}
+                      for s in chosen]))
+    shutil.rmtree(BASE, ignore_errors=True); sys.exit(0)
+if not 1 <= args.jobs <= 16:
+    ap.error("--jobs must be between 1 and 16 (the port range supports 16 workers)")
+if not args.worker and not args.sections and args.jobs > 1:
+    from parallel_runner import run
+    try:
+        code = run(HERE, words, args.jobs)
+    finally:
+        cleanup()
+    sys.exit(code)
+try:
+    run_sections(chosen, not (words or args.sections))
 finally:
     cleanup()
 print("FAILED" if failed else "ALL PASSED")
