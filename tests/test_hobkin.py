@@ -181,7 +181,7 @@ def sec_unit():
               not errors and os.stat(path).st_mode & 0o7777 == 0o600 and os.listdir(td) == ["context.jsonl"]
               and open(path).read() in {f"value-{i}\n" for i in range(8)}, (errors, os.listdir(td), oct(os.stat(path).st_mode)))
 
-    # A broken JSON file is not a default-shaped file: report it and preserve every byte.
+    # A broken JSON file is set aside (every byte kept, and said), and the update still lands.
     import contextlib, io
     with tempfile.TemporaryDirectory() as td:
         path = os.path.join(td, "limits.json")
@@ -190,33 +190,27 @@ def sec_unit():
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             result = hk.update_json_locked(path, lambda d: d.update(changed=True), {"hits": []})
-        check("[json] corrupt JSON is reported and never overwritten with defaults",
-              open(path).read() == broken and result == {"hits": []} and "isn't valid JSON" in err.getvalue()
-              and "leaving it unchanged" in err.getvalue(), (open(path).read(), err.getvalue()))
+        aside = [n for n in os.listdir(td) if n.startswith("limits.json.broken-")]
+        check("[json] corrupt JSON is set aside, never lost, and the update still lands",
+              len(aside) == 1 and open(os.path.join(td, aside[0])).read() == broken and result == {"hits": [], "changed": True}
+              and json.load(open(path)) == result and "set it aside" in err.getvalue(), (os.listdir(td), err.getvalue()))
 
-    # Stash redaction fails closed when it cannot know the configured secrets; the live feed remains best-effort.
+    # The secret inventory is best effort: a key file that isn't on this machine is skipped, never fatal
     with tempfile.TemporaryDirectory() as td:
         old_shared = hk.SHARED
         hk.SHARED = os.path.join(td, "shared")
         agent = os.path.join(td, "agent")
         os.makedirs(hk.SHARED); os.makedirs(agent)
-        cfg_path = os.path.join(hk.SHARED, "config.json")
-        def strict_fails():
-            try: hk.secret_values(agent, strict=True)
-            except ValueError: return True
-            return False
         try:
-            shapes = ["null", "{broken", '{"models": []}']
-            results = []
-            for text in shapes:
-                with open(cfg_path, "w") as f: f.write(text)
-                results.append(strict_fails())
-            with open(cfg_path, "w") as f:
-                json.dump({"models": {"m": {"key_file": os.path.join(td, "missing.key")}}}, f)
-            missing_key_fails = strict_fails()
-            best_effort = hk.secret_values(agent)
-            check("[stash] invalid config shapes and missing key files fail strict secret collection",
-                  all(results) and missing_key_fails and best_effort == [], (results, missing_key_fails, best_effort))
+            with open(os.path.join(td, "here.key"), "w") as f: f.write("key-from-file\n")
+            with open(os.path.join(hk.SHARED, "config.json"), "w") as f:
+                json.dump({"models": {"m": {"key_file": os.path.join(td, "missing.key")}, "n": {"key_file": os.path.join(td, "here.key"),
+                                       "headers": {"X-Auth": "header-value"}}, "bad": []}}, f)
+            got = hk.secret_values(agent)
+            with open(os.path.join(hk.SHARED, "config.json"), "w") as f: f.write("{broken")
+            broken_ok = hk.secret_values(agent) == []
+            check("[stash] the secret inventory takes key files and headers, and skips what isn't there or is broken",
+                  set(got) == {"key-from-file", "header-value"} and broken_ok, (got, broken_ok))
         finally:
             hk.SHARED = old_shared
 
@@ -1937,6 +1931,7 @@ def sec_stash_file():
     open(d + "/work/secret.bin", "wb").write(b"\x00\xffvery-secret")
     open(d + "/work/secret.py", "w").write('TOKEN = "file-secret"\n')
     open(d + "/work/keep.py", "w").write('print("unchanged")\n')
+    open(d + "/work/code.py", "w").write('api_key = os.environ["X"]\ntoken = next(it)\nself.session_id = new_id()\n')
     open(d + "/work/records.jsonl", "w").write(
         '{"text":"-----BEGIN PRIVATE KEY-----"}\n{"text":"file-secret -----END PRIVATE KEY-----"}\n')
     say(d, "remember very-secret file-secret header-secret")   # values available to the stash process must not survive
@@ -1966,6 +1961,8 @@ def sec_stash_file():
     check("[stash] source that would be altered is omitted; clean source stays byte-identical",
           not any(n.endswith("secret.py") for n in names) and "secret.py" in restore
           and tar.extractfile("agent/work/keep.py").read() == b'print("unchanged")\n', (names, restore))
+    check("[stash] code that only looks like it holds a secret (token = next(it)) stays, byte for byte: exact values only",
+          tar.extractfile("agent/work/code.py").read() == b'api_key = os.environ["X"]\ntoken = next(it)\nself.session_id = new_id()\n', names)
     record_lines = tar.extractfile("agent/work/records.jsonl").read().decode().splitlines()
     check("[stash] JSONL redaction never collapses records and every result remains valid JSON",
           len(record_lines) == 2 and all(isinstance(json.loads(line), dict) for line in record_lines)
