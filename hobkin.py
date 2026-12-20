@@ -85,7 +85,7 @@ message. Or run the file directly: python3 hobkin.py ... More: https://github.co
 
 from __future__ import annotations
 
-__version__ = "0.9.4"
+__version__ = "2026.12.20"
 
 import email.utils
 import base64
