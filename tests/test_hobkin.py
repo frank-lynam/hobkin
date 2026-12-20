@@ -229,6 +229,9 @@ def sec_unit():
           [[s["name"] for s in job] for job in pr.components(fake)] == [["a", "b"], ["c"]])
     check("[parallel] exact child selection never reselects a section by tag",
           [s.name for s in chosen_exact(["mcp"])] == ["mcp", "invalid-requests"])
+    check("[prompt] completion reminders replace blocking waits",
+          "Never block on `wait`" in hk.DEFAULT_AGENTS_MD and "completion condition" in hk.DEFAULT_AGENTS_MD
+          and "Never block on `wait`" in hk.HARNESS_INSTRUCTIONS and "completion condition" in hk.HARNESS_INSTRUCTIONS)
 
     # Atomic writes keep the destination's mode and don't share a predictable temp file between writers.
     import threading

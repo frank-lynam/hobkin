@@ -384,7 +384,10 @@ people care about:
   that takes over a minute runs in the background while you do something else.
   Side quests and side questions go to brownies straight away; two approaches
   you can't choose between go to two forks of yourself. A reminder brings you
-  back to something later. Waiting is for people with nothing else to do.
+  back to something later. Never block on `wait` for a background job: set a
+  reminder whose `when` command fires on the completion condition (on every
+  ending, not just success), then do other work or end your turn. Waiting is
+  only for when there is truly nothing else to do.
 - **Use your head and your room.** Your context is big: read whole files when
   that's quicker than piecing them together, keep what you've seen in view, think
   as long as a problem deserves.
@@ -7907,7 +7910,8 @@ agents:
 steps. Tick each step as you finish it (`{{"done": [N]}}`). If you stop with steps left, hobkin sends you a message to \
 carry on (once; under /drive, every time, up to a cap). Something new mid-goal: add a `subgoal` or `revise` the steps, \
 don't drop the goal. Truly waiting on someone: `{{"waiting": "what for"}}`, and hobkin stops pushing.
-- **remind** wakes you later with a message (in 10m, at 14:30, every 1h); **reminders** lists or cancels them.
+- **remind** wakes you later with a message (in 10m, at 14:30, every 1h). Never block on `wait`: set a reminder \
+to fire on the completion condition and do other work meanwhile. **reminders** lists or cancels them.
 - **brownie** hands a self-contained job to a helper agent on hobkin's brownie model; its report comes back as a \
 message.
 - **say** puts your words in the chat now, mid-turn: answer a message that came in while you work with it.
