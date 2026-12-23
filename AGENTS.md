@@ -31,7 +31,10 @@
   fallbacks. Assume a fresh install in an austere environment. Setup commands on
   a machine that's already set up add to it (the new agent's own folder) and
   never rewrite what's shared; `service add` won't replace another hobkin's
-  service template without `--force`.
+  service template without `--force`. **The one exception** (the owner's call):
+  `_shared/AGENTS.md` is hobkin's own and always matches `DEFAULT_AGENTS_MD`
+  (`ensure_shared`), so a new persona reaches every agent on upgrade; custom
+  personas live in an agent's own folder.
 - **Safe mode must never fail open.** Every command and job an agent runs goes through `sandboxed()`;
   hobkin's own writes on the agent's behalf go through `writable()`. If Landlock isn't there or the
   start-up probe doesn't hold, the agent doesn't start. Nothing in an agent's reach may turn it off

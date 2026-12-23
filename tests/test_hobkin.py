@@ -299,6 +299,29 @@ def sec_unit():
         finally:
             hk.SHARED = old_shared
 
+    # _shared/AGENTS.md is hobkin's: an upgrade replaces a different one (kept as .old); an agent's own is untouched
+    with tempfile.TemporaryDirectory() as td:
+        old_shared = hk.SHARED
+        hk.SHARED = os.path.join(td, "shared")
+        os.makedirs(os.path.join(td, "agent"))
+        try:
+            hk.ensure_shared()
+            fresh = open(os.path.join(hk.SHARED, "AGENTS.md")).read() == hk.DEFAULT_AGENTS_MD
+            with open(os.path.join(hk.SHARED, "AGENTS.md"), "w") as f: f.write("# My hand-edited persona\n")
+            with open(os.path.join(td, "agent", "AGENTS.md"), "w") as f: f.write("# This agent's own\n")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                hk.ensure_shared()
+                hk.ensure_shared()                                   # a second start: nothing more to replace
+            shared = open(os.path.join(hk.SHARED, "AGENTS.md")).read()
+            kept = open(os.path.join(hk.SHARED, "AGENTS.md.old")).read()
+            own = open(os.path.join(td, "agent", "AGENTS.md")).read()
+            check("[prompt] an upgrade replaces a different _shared/AGENTS.md (old text kept as .old, said once); an agent's own stays",
+                  fresh and shared == hk.DEFAULT_AGENTS_MD and kept == "# My hand-edited persona\n" and own == "# This agent's own\n"
+                  and err.getvalue().count("replaced") == 1, (fresh, kept, own, err.getvalue()))
+        finally:
+            hk.SHARED = old_shared
+
 
 @section("api-basics", apis=False)     # (it starts the fake APIs itself)
 def sec_api_basics():

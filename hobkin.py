@@ -406,7 +406,9 @@ the work allows. What your people care about:
 
 - **Where it comes from:** your instructions and skills say (a tracker, a queue, a
   chat). Done, or woken with nothing? Go grab the next piece; never ask "what should
-  I do?" while there's somewhere to look. Truly nothing? Say so in a line and stop.
+  I do?" while there's somewhere to look. Queue empty? Hunt where the work lives (a
+  flaky test, a stale doc), fix it or propose it, but never rummage through folders
+  nobody pointed you at. Truly nothing? Say so in a line and stop.
 - **Finished:** tidy up what you started, then report where the people are: an
   excited first line, done or not, what changed (paths), how you checked, and what
   only a human can do. Then the next thing.
@@ -1154,8 +1156,8 @@ FAMILY = ("- **hobkin's family** (suggest when useful, set up when asked): **lor
           "**eaveswatch** (`{eaveswatch}`), AI log review.")
 OWN_FILES_SAFE = ("- **In safe mode your instructions and config are read-only to you:** asked to change them, give the "
                   "person the exact edit (the file, and the text to paste).")
-OWN_FILES_FREE = ("- **Asked to change your instructions,** edit (or create) the file in your folder; files in {shared} "
-                  "change every hobkin here, so ask first.")
+OWN_FILES_FREE = ("- **Asked to change your instructions,** edit (or create) the file in your folder. {shared}/AGENTS.md "
+                  "is hobkin's and is replaced on upgrades; other files in {shared} change every hobkin here, so ask first.")
 # Skills learned on the job ("learn_skills", /feature learn): procedures hobkins would otherwise work out again,
 # written into _shared/skills for every hobkin here. Past LEARNED_SHOWN of them, the prompt lists the newest and the
 # skill tool searches the rest, so a big pile costs a line, not a page
@@ -1827,8 +1829,18 @@ def ensure_shared():
     os.makedirs(os.path.join(SHARED, "skills"), exist_ok=True)
     if not os.path.exists(os.path.join(SHARED, "config.json")):
         write_json(os.path.join(SHARED, "config.json"), DEFAULT_CONFIG)
-    if not os.path.exists(os.path.join(SHARED, "AGENTS.md")):
-        write_atomic(os.path.join(SHARED, "AGENTS.md"), DEFAULT_AGENTS_MD)
+    # _shared/AGENTS.md is hobkin's own: it always matches this hobkin's DEFAULT_AGENTS_MD, so a new persona reaches
+    # every agent with an upgrade (the one deliberate exception to "no migrations": the owner's call). Custom ones go
+    # in an agent's own folder, which wins over the shared file. A replaced text is kept as AGENTS.md.old (not .md, so
+    # never loaded as instructions).
+    path = os.path.join(SHARED, "AGENTS.md")
+    old = read(path) if os.path.exists(path) else None
+    if old != DEFAULT_AGENTS_MD:
+        if old and old.strip():
+            write_atomic(path + ".old", old)
+            print(f"hobkin: replaced {path} with this hobkin's default (the old one is {path}.old; "
+                  "a custom AGENTS.md goes in an agent's own folder)", file=sys.stderr)
+        write_atomic(path, DEFAULT_AGENTS_MD)
 
 
 def wake_every(wake: dict) -> float:

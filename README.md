@@ -197,8 +197,9 @@ tmux, or a systemd user service.
 
 `~/.hobkins/_shared/` holds what all agents share: `config.json`, `AGENTS.md` (how
 to work as a hobkin: who it is, what its people care about, and what its tools are
-good for; no routine, unless guided mode adds one; created on first run, edit freely: it's never
-overwritten, so new defaults reach it only if you delete it), an optional `SOUL.md`,
+good for; no routine, unless guided mode adds one; **hobkin's own: it's replaced with the current default
+whenever hobkin starts and finds it different**, the previous text kept as `AGENTS.md.old`; for a custom
+persona, put an `AGENTS.md` in an agent's own folder, which replaces the shared one), an optional `SOUL.md`,
 any other `.md` instructions, `secrets.env`, `keys/` (API keys from setup, readable
 only by you) and `skills/`. `~/.hobkins/_incidents/` holds shared incidents' holds.
 
@@ -210,8 +211,7 @@ only by you) and `skills/`. `~/.hobkins/_incidents/` holds shared incidents' hol
 4. `MEMORY.md`.
 
 `AGENTS.md` is the persona: how a hobkin is and works, nothing about hobkin's own tools, so it goes with a
-hobkin to another harness too (`hobkin persona`, below). An `AGENTS.md` from before 0.8.3 still holds a "Your
-tools, and what they're good for" section; the guide now comes from the code, so delete that section from yours.
+hobkin to another harness too (`hobkin persona`, below).
 
 Each `.md` file is taken from the agent's folder if it has one, otherwise from
 `_shared/`. The prompt is rebuilt every turn, so edits take effect on the next one.
@@ -1069,8 +1069,9 @@ workspace, and the field lore.
 
 The system prompt tells each agent where its files are and how its instructions work: the `.md`
 files in `_shared/` and in its own folder (its own replaces the shared one of the same name), read
-again for every step. Asked to "update your AGENTS.md", it edits the file in its own folder (asking
-first before touching `_shared/`, which changes every hobkin on the machine). In safe mode its
+again for every step. Asked to "update your AGENTS.md", it edits the file in its own folder
+(`_shared/AGENTS.md` is hobkin's and replaced on upgrades; it asks before touching the rest of `_shared/`,
+which changes every hobkin on the machine). In safe mode its
 instructions and config are read-only to it, so it hands you the exact edit instead. Any change to
 an instruction file, its own or a person's, is shown in the chat with the diff.
 
@@ -1334,7 +1335,7 @@ carries a line telling it to check the open items in its memory against the real
 (the PR, the ticket, the run) and drop what's done, asking briefly about anything it can't
 check (the instructions also have it write each open item with how to tell it's done); an
 agent that says what it'll do next and then stops is told to do it, one that stops with goal steps unticked is pushed on, and someone waiting for an
-answer gets one. All of it is plain text in hobkin.py and AGENTS.md, so rein it in as you like.
+answer gets one. All of it is plain text in hobkin.py and AGENTS.md, so rein it in as you like (in an agent's own `AGENTS.md`: the shared one follows hobkin's default).
 
 ## As a hearthboard worker
 
