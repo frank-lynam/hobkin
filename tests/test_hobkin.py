@@ -230,6 +230,18 @@ def sec_unit():
     check("[chat] a message during the after-report chores gets an answer the chat shows",
           ag.after_report is False and ag.pending == [] and res == [{"type": "text", "text": "[operator, while you work] still there?"}], res)
 
+    # A text-only model: no view_image offered, a call refused; a proxy's "Request too large" counts as too long
+    ag = hk.Agent.__new__(hk.Agent)
+    ag.cfg, ag.model = {}, types.SimpleNamespace(cfg={"images": False})
+    ag.own_tools, ag.panes_ok = (lambda: ([], {})), (lambda: False)
+    names = [t["name"] for t in ag.tools()]
+    msg, err = ag.view_image("x.png")
+    ag.model.cfg = {}
+    check('[image] "images": false hides view_image and refuses a call; the default offers it',
+          "view_image" not in names and err and "can't see images" in msg and "view_image" in [t["name"] for t in ag.tools()], names)
+    check("[compact] a 413 'Request too large' is too long (so the history is shrunk and retried)",
+          bool(hk.is_too_long(hk.ApiError(413, '{"error":{"message":"Request too large"}}'))))
+
     import parallel_runner as pr
     remapped, mapped = pr.check_remapping()
     check("[parallel] worker port remapping covers URLs and command payloads", remapped, mapped)

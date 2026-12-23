@@ -85,7 +85,7 @@ message. Or run the file directly: python3 hobkin.py ... More: https://github.co
 
 from __future__ import annotations
 
-__version__ = "2026.12.23"
+__version__ = "2026.12.23.1"
 
 import email.utils
 import base64
@@ -355,7 +355,7 @@ MODEL_TYPES = {"api": str, "base_url": str, "model": str, "key_env": (str, type(
                "context_tokens": (int, type(None)), "requests_per_minute": (int, float, type(None)), "headers": dict,
                "max_output_tokens": (int, type(None)), "prompt_cache": (bool, type(None)),
                "thinking": (str, int, dict, type(None)), "effort": (str, type(None)), "extra_body": dict,
-               "drive": (bool, type(None)), "guided": (bool, type(None)), "rate_limit": (dict, type(None)), "note": (str, type(None))}
+               "drive": (bool, type(None)), "guided": (bool, type(None)), "images": (bool, type(None)), "rate_limit": (dict, type(None)), "note": (str, type(None))}
 
 
 DEFAULT_AGENTS_MD = """# How you are
@@ -3107,7 +3107,7 @@ def context_limit_from_error(text):
 
 
 def is_too_long(err):
-    return err.status in (400, 413) and re.search(r"too long|context length|context window|maximum context|too many tokens", err.text, re.I)
+    return err.status in (400, 413) and re.search(r"too long|too large|context length|context window|maximum context|too many tokens", err.text, re.I)
 
 
 # ---- agent: the Agent: setup, context file, input, tools, nudges, reminders, model calls, compaction, the loop
@@ -4778,7 +4778,12 @@ class Agent:
             servers = "; ".join(f"{n}" + (f" ({c['about']})" if isinstance(c, dict) and c.get("about") else "")
                                 for n, c in self.cfg["mcp_servers"].items())
             mcp = [{**MCP_TOOL, "description": MCP_TOOL["description"].format(servers=servers)}]
-        return TOOLS + team + notify + lore + panes + mcp + self.own_tools()[0]
+        base = TOOLS if self.sees_images() else [t for t in TOOLS if t["name"] != "view_image"]
+        return base + team + notify + lore + panes + mcp + self.own_tools()[0]
+
+    def sees_images(self) -> bool:
+        """A model set "images": false (a text-only one, or a bridge that drops them) isn't offered view_image."""
+        return getattr(self, "model", None) is None or self.model.cfg.get("images", True) is not False
 
     def mcp_on(self) -> bool:
         return bool(self.cfg.get("mcp_servers")) and self.feature("mcp")
@@ -6075,6 +6080,9 @@ class Agent:
                 f"Paths in these instructions are relative to that folder: use {folder}/<path>.\n\n{read(path)}"), False
 
     def view_image(self, path: str) -> ToolResult:
+        if not self.sees_images():
+            return ("This model can't see images (its config says \"images\": false). Describe the image another "
+                    "way: its size and metadata, a tool that reads it, or ask someone to look."), True
         full = self.resolve(path)
         if self.fs_kind(full) != "f":
             return f"No such file: {full}", True

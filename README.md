@@ -450,6 +450,10 @@ the API again a day later, in case the error was misread).
 Windows can change (a local server restarted with a different size): the API is
 asked again before each compaction, after a "too long" error that doesn't say the
 limit, and on `/limits`.
+
+**A text-only model:** set `"images": false` on its entry and it isn't offered
+`view_image` (a call says it can't see images). Otherwise every image it looks at
+stays in its conversation as base64, which a text-only model or a web bridge can't use.
 `state.json` records where the number came from.
 
 **Room to think, and compaction that keeps the thread.** The window it works within is
