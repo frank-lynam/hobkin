@@ -338,7 +338,7 @@ def sec_api_basics():
             settled()
             sysp = json.dumps(ctx(d)[0])
             check("[neighbours] the prompt names the other hobkins here and how to reach them; a send from a hobkin says who it's from",
-                  "zbodkin" in sysp and "own workspace" in sysp and "send NAME" in sysp and f"[from {aid}] hello neighbour" in queued,
+                  "zbodkin" in sysp and "own folder" in sysp and "send NAME" in sysp and f"[from {aid}] hello neighbour" in queued,
                   (queued, sysp[-1200:]))
             shutil.rmtree(h + "/zbodkin")
             say(d, "one-by-one: 5")                           # a model making its calls one reply at a time
@@ -889,7 +889,7 @@ def sec_operator():
           "frank is waiting for an answer" in json.dumps(last_results(d)), last_results(d))
     check("[who] system prompt names the operator", "Messages that arrive here directly are from frank" in ctx(d)[0]["content"])
     check("[memory] the prompt says memory is a sketch to check", "A sketch of where you were, not the truth" in ctx(d)[0]["content"]
-          and "What you remember is a sketch" in ctx(d)[0]["content"])
+          and "Memory is a sketch" in ctx(d)[0]["content"])
     check("[who] out log uses the name", "frank> hello there" in open(d + "/out").read())
     say(d, 'run: echo "Hi frank, working on the tickets now!"'); wait_for(d, "Done. Output was: Hi frank")
     say(d, "run: echo done-marker"); wait_for(d, "Done. Output was: done-marker")
@@ -1386,9 +1386,9 @@ def sec_setup():
     check("[chat] a one-line clip is the start and …, not the whole text again",
           hb.clip("running `" + "x" * 80 + "`", 20, 0) == "running `xxxxxxxxxx…", hb.clip("x" * 80, 20, 0))
     ctx_s1 = open(hs + "/s1/context.jsonl").read()
-    check("[chat] agents are asked to backtick file names and paths", "put file names, paths, commands, ids" in ctx_s1)
+    check("[chat] agents are asked to backtick file names and paths", "`backticks` for paths, commands and names" in ctx_s1)
     check("[prompt] the default personality tests lightly, asks before any test harness, hands validation over",
-          "**YOLO on testing.**" in ctx_s1 and "Never build a test harness without" in ctx_s1
+          "**YOLO on testing.**" in ctx_s1 and "building a test harness" in ctx_s1
           and "**Team up on validation.**" in ctx_s1 and "verify the whole result" not in ctx_s1, ctx_s1[:300])
     check("[prompt] a check handed over goes where it reports, paste-ready; no handoff or checklist files",
           "hand it over where you report" in ctx_s1 and "paste and run" in ctx_s1
@@ -1519,7 +1519,7 @@ def sec_own_files():
     run("chat", "s1", input="hello again\n")
     sp = ctx(hs + "/s1")[0]["content"]
     check("[self] the system prompt says where its files are and how its instructions work", "# Your own files" in sp
-          and hs + "/s1" in sp and "a change applies on your next one" in sp and "edit (or create) the file in your folder" in sp, sp[:300])
+          and hs + "/s1" in sp and "Changes apply on your next step" in sp and "edit (or create) the file in your folder" in sp, sp[:300])
     check("[self] it knows its own source is the truth about it, and how to find its way around it",
           "Your source is the truth about you" in sp and "grep -n '^# ----'" in sp, sp[-1500:])
     check("[self] the blooper reel is in the prompt once (not also as an instruction file)", sp.count("marker-7731") == 1,
@@ -3053,7 +3053,7 @@ def sec_helpers():
           "# Skills you learn" in sp and "_shared/skills/NAME/SKILL.md" in sp and "**how-22**" in sp and "**how-0**" not in sp
           and "3 more learned skills" in sp and "You have no work system" in sp, sp[-1500:])
     check("[learn] doing the same steps a second time is a reason to write a skill, and mechanical steps go in a script",
-          "same steps a second time" in sp and "put them in a script beside it" in sp, sp[-1500:])
+          "the same steps twice" in sp and "a script beside it for mechanical steps" in sp, sp[-1500:])
     do('call: skill {"name": "deploy staging"}')
     check("[learn] the skill tool with words finds a learned skill that isn't listed",
           until(lambda: "these fit" in ctxt(d) and "deploy the staging box" in ctxt(d).split("these fit")[1], 15), ctxt(d)[-400:])
