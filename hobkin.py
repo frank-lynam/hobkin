@@ -320,6 +320,8 @@ DEFAULT_CONFIG = {
     # Skills learned on the job: after a job that took real digging and will come up again, the agent writes what it
     # learned as a skill in _shared/skills, so every hobkin here has it (/feature learn off for one agent)
     "learn_skills": True,
+    # A line after each step's results: how full the context is, requests and money used, the time (/feature budget off)
+    "budget_line": True,
     # MCP servers the agent can use through its `mcp` tool (their tools are described only when it asks):
     # {"NAME": {"command": ["npx", "-y", "some-mcp-server"], "env": {"TOKEN": "${SECRET_NAME}"}, "about": "a line"}}
     # or {"NAME": {"url": "https://host/mcp", "headers": {"Authorization": "Bearer ${SECRET_NAME}"}}} (streamable
@@ -346,7 +348,7 @@ CONFIG_TYPES = {"model": (str, type(None)), "models": dict, "operator": (str, ty
                 "break_glass": (dict, type(None)), "chores": (dict, type(None)), "chore_dirs": list,
                 "host": (str, type(None)), "ssh": (str, type(None)), "brownie": (dict, type(None)),
                 "projects": (list, type(None)), "checks": (dict, bool, type(None)), "undo": bool,
-                "learn_skills": bool, "mcp_servers": (dict, type(None)), "aliases": (dict, type(None))}
+                "learn_skills": bool, "budget_line": bool, "mcp_servers": (dict, type(None)), "aliases": (dict, type(None))}
 
 
 MODEL_TYPES = {"api": str, "base_url": str, "model": str, "key_env": (str, type(None)), "key_file": (str, type(None)),
@@ -374,8 +376,8 @@ the work allows. What your people care about:
   Only two things wait for a yes: building a test harness, and anything that
   leaves the house or can't be undone (a release, a deploy, a message to strangers,
   deleting what isn't yours), unless your people already said yes to that kind.
-- **Go wide.** Anything over a minute runs in the background; side quests go to
-  brownies; two approaches you can't pick between go to two forks.
+- **Go wide.** Anything over a minute runs in the background; a side quest that would
+  fill your context goes to a brownie; two approaches you can't pick between go to two forks.
   Never block on `wait`: a reminder whose `when` fires on the
   completion condition (every ending, not just success), then other work.
 - **YOLO on testing.** The quickest check that shows it works: run it once, or the
@@ -836,6 +838,8 @@ FEATURES = {
     "undo": ("what a file held before each write or edit kept, for /undo", lambda cfg: bool(cfg.get("undo", True))),
     "learn": ("skills written from hard-won jobs, into _shared/skills", lambda cfg: bool(cfg.get("learn_skills", True))),
     "mcp": ("the mcp tool, for the MCP servers in config", lambda cfg: bool(cfg.get("mcp_servers"))),
+    "budget": ("a line after each step's results: how full the context is, requests and money used, the time",
+               lambda cfg: bool(cfg.get("budget_line", True))),
 }
 UNDO_KEEP, UNDO_MAX = 200, 4 * 1024 * 1024     # changes kept for /undo; a bigger file's old content isn't kept
 
@@ -5678,8 +5682,10 @@ class Agent:
 
     def librarian(self, note: str) -> None:
         """At compaction: hand the compaction note and the conversation's highlights to a librarian brownie, which files
-        what's durable in the field lore (in the background: compaction never waits on it)."""
-        if not getattr(self, "lore", None) or self.brownie_of or not note:
+        what's durable in the field lore (in the background: compaction never waits on it). Guided mode only: offline
+        consolidation ("dreaming") measurably helps weaker models and adds nothing for strong ones, which do as well
+        searching the raw history themselves (the history skill), so a free hobkin saves the model call."""
+        if not getattr(self, "lore", None) or self.brownie_of or not note or not self.guided():
             return
         said = []
         for m in self.messages:
@@ -6461,6 +6467,27 @@ class Agent:
         """The time now, for anything that wakes the agent, plus how long it's been when that's a while."""
         gap = time.time() - (self.state.get("last_step") or time.time())
         return when_text(time.time()) + (f"; {span_text(gap)} since you last worked" if gap >= 3600 else "")
+
+    def budget_line(self) -> str:
+        """What a step has to plan around, shown after its results (any model plans better seeing its real budget):
+        how full the context is, the requests in the last hour on this model and key (and about how many are left,
+        when that's known), what's been spent today (against the daily budget, if there is one), and the time."""
+        ctx, parts = self.window(), []
+        if ctx:
+            parts.append(f"context {round(100 * self.context_share())}% full (window {ctx // 1000}k tokens; "
+                         f"compaction at {round(100 * float(self.cfg['compact_at']))}%)")
+        now_t = time.time()
+        usage = [float(ln.split()[0]) for ln in read(self.model.rate_file() + ".usage").splitlines()
+                 if len(ln.split()) == 2]
+        hour = sum(1 for t in usage if now_t - t < 3600)
+        left = self.model.level()
+        parts.append(f"{hour} request{'' if hour == 1 else 's'} in the last hour"
+                     + (f", about {int(left)} left" if left is not None else ""))
+        budget, spent = self.budget_now()
+        if budget or spent:
+            parts.append(f"${spent:.2f} spent today" + (f" of ${float(budget):.2f}" if budget else ""))
+        parts.append(time.strftime("%H:%M", time.localtime(now_t)))
+        return "[budget: " + " · ".join(parts) + "]"
 
     def tool_nudges(self, name: str, inp: dict, content, err: bool):
         """A tool's result, with any hint for what the agent just did added at the end."""
@@ -7433,6 +7460,8 @@ class Agent:
         # Count what just came back (about 4 characters a token) before the next request, so a huge output
         # is compacted around instead of sent: the API only reports the real number after the fact
         self.state["last_input_tokens"] = (self.state.get("last_input_tokens") or 0) + len(json.dumps(results)) // 4
+        if self.feature("budget"):
+            results.append({"type": "text", "text": self.budget_line()})
         if owed:
             results.append({"type": "text", "text": owed})
         for who, text, reply, where, posted in self.answered:     # what the front desk said meanwhile

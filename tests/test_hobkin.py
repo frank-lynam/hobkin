@@ -1547,6 +1547,11 @@ def sec_own_files():
           and "zgrep" in sp and "archive/" in sp, sp[-1500:])
     check("[self] it knows its own source is the truth about it, and how to find its way around it",
           "Your source is the truth about you" in sp and "grep -n '^# ----'" in sp, sp[-1500:])
+    steps = [b.get("text", "") for m in ctx(hs + "/s1") if m["role"] == "user" and isinstance(m["content"], list)
+             for b in m["content"] if b.get("type") == "text" and b.get("text", "").startswith("[budget: ")]
+    check("[budget] each step's results end with the budget: context, requests in the last hour, the time",
+          bool(steps) and " in the last hour" in steps[-1] and re.search(r" · \d\d:\d\d\]$", steps[-1]) is not None,
+          [m for m in ctx(hs + "/s1")][-2:])
     check("[self] the blooper reel is in the prompt once (not also as an instruction file)", sp.count("marker-7731") == 1,
           sp.count("marker-7731"))
     out = open(hs + "/s1/out").read()
@@ -1595,15 +1600,26 @@ def sec_librarian_moved():
 
 @section("librarian-compaction", needs=["setup"])
 def sec_librarian_compaction():
-    # Compaction hands the conversation to a librarian brownie, in the background, its report only logged
+    # Free mode: no librarian at compaction (strong models do as well searching the raw history themselves)
+    def librarians():
+        import glob
+        return sum(open(f, errors="replace").read().count("librarian (brownie #")
+                   for f in [hs + "/s1/out"] + glob.glob(hs + "/s1/archive/out-*.log"))
+    before = librarians()
+    run("chat", "s1", input="/compact\n")
+    time.sleep(1.5)
+    check("[lore] in free mode, compaction sends no librarian", librarians() == before, open(hs + "/s1/out").read()[-600:])
+    # Guided mode: compaction hands the conversation to a librarian brownie, in the background, its report only logged
+    run("chat", "s1", input="/guided on\n")
     run("chat", "s1", input="/compact\n")
     for _ in polls(30, 0.05):
-        if "librarian (brownie #" in open(hs + "/s1/out").read(): break
+        if librarians() > before: break
         time.sleep(0.05)
     out = open(hs + "/s1/out").read()
-    check("[lore] at compaction a librarian brownie gets the note, and reports to the log, not the agent",
-          "librarian (brownie #" in out and not any("a brownie you sent reports back" in json.dumps(m) for m in ctx(hs + "/s1")),
+    check("[lore] in guided mode, at compaction a librarian brownie gets the note, and reports to the log, not the agent",
+          librarians() > before and not any("a brownie you sent reports back" in json.dumps(m) for m in ctx(hs + "/s1")),
           out[-800:])
+    run("chat", "s1", input="/guided off\n")
 
 
 @section("lore-tidy", needs=["lore"])
