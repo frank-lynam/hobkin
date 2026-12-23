@@ -299,6 +299,29 @@ def sec_unit():
         finally:
             hk.SHARED = old_shared
 
+    # _shared/AGENTS.md is hobkin's: an upgrade replaces a different one (kept as .old); an agent's own is untouched
+    with tempfile.TemporaryDirectory() as td:
+        old_shared = hk.SHARED
+        hk.SHARED = os.path.join(td, "shared")
+        os.makedirs(os.path.join(td, "agent"))
+        try:
+            hk.ensure_shared()
+            fresh = open(os.path.join(hk.SHARED, "AGENTS.md")).read() == hk.DEFAULT_AGENTS_MD
+            with open(os.path.join(hk.SHARED, "AGENTS.md"), "w") as f: f.write("# My hand-edited persona\n")
+            with open(os.path.join(td, "agent", "AGENTS.md"), "w") as f: f.write("# This agent's own\n")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                hk.ensure_shared()
+                hk.ensure_shared()                                   # a second start: nothing more to replace
+            shared = open(os.path.join(hk.SHARED, "AGENTS.md")).read()
+            kept = open(os.path.join(hk.SHARED, "AGENTS.md.old")).read()
+            own = open(os.path.join(td, "agent", "AGENTS.md")).read()
+            check("[prompt] an upgrade replaces a different _shared/AGENTS.md (old text kept as .old, said once); an agent's own stays",
+                  fresh and shared == hk.DEFAULT_AGENTS_MD and kept == "# My hand-edited persona\n" and own == "# This agent's own\n"
+                  and err.getvalue().count("replaced") == 1, (fresh, kept, own, err.getvalue()))
+        finally:
+            hk.SHARED = old_shared
+
 
 @section("api-basics", apis=False)     # (it starts the fake APIs itself)
 def sec_api_basics():
@@ -338,7 +361,7 @@ def sec_api_basics():
             settled()
             sysp = json.dumps(ctx(d)[0])
             check("[neighbours] the prompt names the other hobkins here and how to reach them; a send from a hobkin says who it's from",
-                  "zbodkin" in sysp and "own workspace" in sysp and "send NAME" in sysp and f"[from {aid}] hello neighbour" in queued,
+                  "zbodkin" in sysp and "own folder" in sysp and "send NAME" in sysp and f"[from {aid}] hello neighbour" in queued,
                   (queued, sysp[-1200:]))
             shutil.rmtree(h + "/zbodkin")
             say(d, "one-by-one: 5")                           # a model making its calls one reply at a time
@@ -889,7 +912,7 @@ def sec_operator():
           "frank is waiting for an answer" in json.dumps(last_results(d)), last_results(d))
     check("[who] system prompt names the operator", "Messages that arrive here directly are from frank" in ctx(d)[0]["content"])
     check("[memory] the prompt says memory is a sketch to check", "A sketch of where you were, not the truth" in ctx(d)[0]["content"]
-          and "What you remember is a sketch" in ctx(d)[0]["content"])
+          and "Memory is a sketch" in ctx(d)[0]["content"])
     check("[who] out log uses the name", "frank> hello there" in open(d + "/out").read())
     say(d, 'run: echo "Hi frank, working on the tickets now!"'); wait_for(d, "Done. Output was: Hi frank")
     say(d, "run: echo done-marker"); wait_for(d, "Done. Output was: done-marker")
@@ -1257,6 +1280,13 @@ def sec_limits():
         raise AssertionError("context window log arrived without the state write")  # the log precedes the state write
     check("[limits] /limits picks up a changed window", json.load(open(d + "/state.json"))["context_tokens"] == 60000)
     p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
+    h = home("limits2", {"api": "anthropic", "base_url": "http://127.0.0.1:48705", "model": "fake", "key_env": "TESTKEY",
+                         "context_tokens": 1500}, {"idle_prompt": None})
+    p, aid, d = start(h)
+    say(d, "hello")
+    wait_for(d, "window of 1500: the window is wrong", 30)
+    check("[limits] a request bigger than the window it was given says the window is wrong", True)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -1386,9 +1416,9 @@ def sec_setup():
     check("[chat] a one-line clip is the start and …, not the whole text again",
           hb.clip("running `" + "x" * 80 + "`", 20, 0) == "running `xxxxxxxxxx…", hb.clip("x" * 80, 20, 0))
     ctx_s1 = open(hs + "/s1/context.jsonl").read()
-    check("[chat] agents are asked to backtick file names and paths", "put file names, paths, commands, ids" in ctx_s1)
+    check("[chat] agents are asked to backtick file names and paths", "`backticks` for paths, commands and names" in ctx_s1)
     check("[prompt] the default personality tests lightly, asks before any test harness, hands validation over",
-          "**YOLO on testing.**" in ctx_s1 and "Never build a test harness without" in ctx_s1
+          "**YOLO on testing.**" in ctx_s1 and "building a test harness" in ctx_s1
           and "**Team up on validation.**" in ctx_s1 and "verify the whole result" not in ctx_s1, ctx_s1[:300])
     check("[prompt] a check handed over goes where it reports, paste-ready; no handoff or checklist files",
           "hand it over where you report" in ctx_s1 and "paste and run" in ctx_s1
@@ -1519,9 +1549,16 @@ def sec_own_files():
     run("chat", "s1", input="hello again\n")
     sp = ctx(hs + "/s1")[0]["content"]
     check("[self] the system prompt says where its files are and how its instructions work", "# Your own files" in sp
-          and hs + "/s1" in sp and "a change applies on your next one" in sp and "edit (or create) the file in your folder" in sp, sp[:300])
+          and hs + "/s1" in sp and "Changes apply on your next step" in sp and "edit (or create) the file in your folder" in sp, sp[:300])
+    check("[self] it knows its past is searchable: the archive, gzipped, zgrep", "Your past is searchable" in sp
+          and "zgrep" in sp and "archive/" in sp, sp[-1500:])
     check("[self] it knows its own source is the truth about it, and how to find its way around it",
           "Your source is the truth about you" in sp and "grep -n '^# ----'" in sp, sp[-1500:])
+    steps = [b.get("text", "") for m in ctx(hs + "/s1") if m["role"] == "user" and isinstance(m["content"], list)
+             for b in m["content"] if b.get("type") == "text" and b.get("text", "").startswith("[budget: ")]
+    check("[budget] each step's results end with the budget: context, requests in the last hour, the time",
+          bool(steps) and " in the last hour" in steps[-1] and re.search(r" · \d\d:\d\d\]$", steps[-1]) is not None,
+          [m for m in ctx(hs + "/s1")][-2:])
     check("[self] the blooper reel is in the prompt once (not also as an instruction file)", sp.count("marker-7731") == 1,
           sp.count("marker-7731"))
     out = open(hs + "/s1/out").read()
@@ -1570,15 +1607,26 @@ def sec_librarian_moved():
 
 @section("librarian-compaction", needs=["setup"])
 def sec_librarian_compaction():
-    # Compaction hands the conversation to a librarian brownie, in the background, its report only logged
+    # Free mode: no librarian at compaction (strong models do as well searching the raw history themselves)
+    def librarians():
+        import glob
+        return sum(open(f, errors="replace").read().count("librarian (brownie #")
+                   for f in [hs + "/s1/out"] + glob.glob(hs + "/s1/archive/out-*.log"))
+    before = librarians()
+    run("chat", "s1", input="/compact\n")
+    time.sleep(1.5)
+    check("[lore] in free mode, compaction sends no librarian", librarians() == before, open(hs + "/s1/out").read()[-600:])
+    # Guided mode: compaction hands the conversation to a librarian brownie, in the background, its report only logged
+    run("chat", "s1", input="/guided on\n")
     run("chat", "s1", input="/compact\n")
     for _ in polls(30, 0.05):
-        if "librarian (brownie #" in open(hs + "/s1/out").read(): break
+        if librarians() > before: break
         time.sleep(0.05)
     out = open(hs + "/s1/out").read()
-    check("[lore] at compaction a librarian brownie gets the note, and reports to the log, not the agent",
-          "librarian (brownie #" in out and not any("a brownie you sent reports back" in json.dumps(m) for m in ctx(hs + "/s1")),
+    check("[lore] in guided mode, at compaction a librarian brownie gets the note, and reports to the log, not the agent",
+          librarians() > before and not any("a brownie you sent reports back" in json.dumps(m) for m in ctx(hs + "/s1")),
           out[-800:])
+    run("chat", "s1", input="/guided off\n")
 
 
 @section("lore-tidy", needs=["lore"])
@@ -2548,6 +2596,10 @@ def sec_subgoals():
     check("[goal] revise reshapes the steps, keeping what's done and the sub-goal's place",
           g["steps"] == ["gather data", "write it", "proofread it"] and g["done"] == [1] and g["subs"][0]["before"] == 2, g)
     r = goal({"revise": {"drop": [1]}}, "Done steps stay done")
+    goal({"subgoal": "Check the numbers", "steps": ["add them up"]}, "Sub-goal set")
+    r = goal({"subgoal": "Find the calculator", "steps": ["look in the drawer"]}, "Sub-goal set")
+    check("[goal] a sub-goal opened on top of an open one says so, naming it",
+          "sits on top of the sub-goal still open (Check the numbers): 2 are open" in r, r[:600])
     p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
@@ -3053,7 +3105,7 @@ def sec_helpers():
           "# Skills you learn" in sp and "_shared/skills/NAME/SKILL.md" in sp and "**how-22**" in sp and "**how-0**" not in sp
           and "3 more learned skills" in sp and "You have no work system" in sp, sp[-1500:])
     check("[learn] doing the same steps a second time is a reason to write a skill, and mechanical steps go in a script",
-          "same steps a second time" in sp and "put them in a script beside it" in sp, sp[-1500:])
+          "the same steps twice" in sp and "a script beside it for mechanical steps" in sp, sp[-1500:])
     do('call: skill {"name": "deploy staging"}')
     check("[learn] the skill tool with words finds a learned skill that isn't listed",
           until(lambda: "these fit" in ctxt(d) and "deploy the staging box" in ctxt(d).split("these fit")[1], 15), ctxt(d)[-400:])
