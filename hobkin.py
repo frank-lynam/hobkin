@@ -1139,6 +1139,9 @@ OWN_FILES = ("# Your own files\n\nYour folder: {dir} ($HOBKIN_DIR).\n"
              "- **Instructions:** the `.md` files in {shared} (every hobkin here) and in your folder (yours replace "
              "the shared ones of the same name). Now: {files}. Changes apply on your next step.\n"
              "- Also: config.json, MEMORY.md, BLOOPERS.md, context.jsonl (this conversation), out (its log), state.json.\n"
+             "- **Your past is searchable:** archive/ keeps every earlier conversation (context-*.jsonl, out-*.log; all "
+             "but the newest gzipped, so `zgrep`; deleted after {keep} days){history}. Need something from before? Look "
+             "it up rather than guess or ask again.\n"
              "{editing}\n"
              "- **Your source is the truth about you:** one file, $HOBKIN_SELF (`grep -n '^# ----'` maps it). To know how a "
              "feature works, read the code, don't guess. `python3 $HOBKIN_SELF --help` is the manual.\n"
@@ -3976,7 +3979,10 @@ class Agent:
         others = [a for a in agent_ids() if a != getattr(self, "id", None)] if not getattr(self, "brownie_of", None) else []
         neighbours = NEIGHBOURS.format(names=", ".join(others[:12]) + (", ..." if len(others) > 12 else ""), home=HOME,
                                        send=NEIGHBOURS_SAFE if safe else NEIGHBOURS_SEND) if others else ""
+        history = (", and the **history** skill searches every hobkin's logs here, word for word, for good"
+                   if os.path.exists(os.path.join(SHARED, "skills", "history", "SKILL.md")) else "")
         parts.append(OWN_FILES.format(
+            keep=KEEP_DAYS, history=history,
             dir=self.dir, shared=SHARED, files=", ".join(order) or "none yet", neighbours=neighbours,
             editing=OWN_FILES_SAFE if safe else OWN_FILES_FREE.format(shared=SHARED), lore=lore,
             family=FAMILY.format(lorewell=pip_install("lorewell"), eaveswatch=pip_install("eaveswatch"))))
