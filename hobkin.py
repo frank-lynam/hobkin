@@ -3306,6 +3306,29 @@ class Agent:
             if out:
                 self.state["api_max_output"] = int(out)
 
+    def check_window(self, used: int) -> None:
+        """After a request: a window that isn't known (so nothing ever compacts), or one the input has run past (the
+        API took more than it said fits: it's wrong, or something in between is cutting the conversation silently),
+        is asked for again, at most hourly; if that doesn't settle it, the log says so and what to set."""
+        ctx = self.state.get("context_tokens")
+        if (ctx and used <= ctx) or time.time() - float(self.state.get("limits_asked_at") or 0) < 3600:
+            return
+        self.state["limits_asked_at"] = time.time()
+        if not self.model.cfg.get("context_tokens"):
+            got, out, src = self.model.query_limits()
+            if got:
+                self.state["context_tokens"], self.state["context_source"] = int(got), src
+            if out:
+                self.state["api_max_output"] = int(out)
+        ctx = self.state.get("context_tokens")
+        if not ctx:
+            self.log("hobkin", f"warning: {self.model.name}'s context window isn't known (its API doesn't say), so this "
+                     f"conversation never compacts (now about {used} tokens); set \"context_tokens\" for it in config.json")
+        elif used > ctx:
+            self.log("hobkin", f"warning: the last request took {used} input tokens, more than {self.model.name}'s window "
+                     f"of {ctx}: the window is wrong, or something is cutting the conversation silently; set "
+                     f"\"context_tokens\" for it in config.json")
+
     def use_model(self, name: str) -> None:
         """Run on configured model `name` from now on (its limits asked for again)."""
         self.model = Model(name, self.cfg["models"][name])
@@ -6132,6 +6155,7 @@ class Agent:
             if not steps:
                 return "A sub-goal needs its steps too.", True
             before = int(inp.get("before_step") or self.next_step(g))
+            under = self.active_sub(g)                # one still open: this one stacks on it
             sub = {"goal": str(inp["subgoal"]), "why": str(inp.get("why") or ""), "steps": steps, "done": [],
                    "open": True, "before": max(1, before), "set": time.time()}
             g.setdefault("subs", []).append(sub)
@@ -6139,8 +6163,14 @@ class Agent:
             self.save_state()
             self.log("goal", f"Sub-goal: {sub['goal']}" + (f" (why: {sub['why']})" if sub["why"] else "") + "\n"
                      + "\n".join(f"{i + 1}. {t}" for i, t in enumerate(steps)))
+            stacked = ""
+            if under:
+                n = sum(1 for x in g["subs"] if x["open"])
+                stacked = (f" It sits on top of the sub-goal still open ({under['goal']}): {n} are open now."
+                           + (" Finish this one, then go back and finish that one before opening another: a stack of"
+                              " detours is how a goal gets lost." if self.guided() else ""))
             return (f"Sub-goal set, before step {sub['before']} of your goal ({g['goal']}). Tick its steps with "
-                    "{\"done\": [N]}; when they're done, you're back on the goal where you left it."), False
+                    "{\"done\": [N]}; when they're done, you're back on the goal where you left it." + stacked), False
         if inp.get("revise"):                         # reshape what's open (the sub-goal, if any), keeping what's done
             r, target = inp["revise"], self.active_sub(g) or g
             if not isinstance(r, dict):
@@ -6790,6 +6820,7 @@ class Agent:
                 self.state["last_step"] = time.time()
                 if used:
                     self.state["last_input_tokens"] = used
+                    self.check_window(used)
                 model.note_usage(used or 0)
                 model.note_cleared()
                 self.count_cost()

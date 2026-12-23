@@ -1280,6 +1280,13 @@ def sec_limits():
         raise AssertionError("context window log arrived without the state write")  # the log precedes the state write
     check("[limits] /limits picks up a changed window", json.load(open(d + "/state.json"))["context_tokens"] == 60000)
     p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
+    h = home("limits2", {"api": "anthropic", "base_url": "http://127.0.0.1:48705", "model": "fake", "key_env": "TESTKEY",
+                         "context_tokens": 1500}, {"idle_prompt": None})
+    p, aid, d = start(h)
+    say(d, "hello")
+    wait_for(d, "window of 1500: the window is wrong", 30)
+    check("[limits] a request bigger than the window it was given says the window is wrong", True)
+    p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
 
@@ -2589,6 +2596,10 @@ def sec_subgoals():
     check("[goal] revise reshapes the steps, keeping what's done and the sub-goal's place",
           g["steps"] == ["gather data", "write it", "proofread it"] and g["done"] == [1] and g["subs"][0]["before"] == 2, g)
     r = goal({"revise": {"drop": [1]}}, "Done steps stay done")
+    goal({"subgoal": "Check the numbers", "steps": ["add them up"]}, "Sub-goal set")
+    r = goal({"subgoal": "Find the calculator", "steps": ["look in the drawer"]}, "Sub-goal set")
+    check("[goal] a sub-goal opened on top of an open one says so, naming it",
+          "sits on top of the sub-goal still open (Check the numbers): 2 are open" in r, r[:600])
     p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
