@@ -74,6 +74,13 @@ def wait_for(d, needle, t=15, file="out"):
         if os.path.exists(os.path.join(d, file)) and needle in open(os.path.join(d, file)).read(): return True
         time.sleep(0.02)
     raise AssertionError(f"timeout waiting for {needle!r} in {file}:\n" + open(os.path.join(d, "out")).read()[-1500:])
+def hk_default_agents():                                    # hobkin's built-in persona, read from the source
+    import ast
+    tree = ast.parse(open(HOB).read())
+    return next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
+                and any(getattr(t, "id", None) == "DEFAULT_AGENTS_MD" for t in n.targets))
+
+
 def read_or_empty(path):                                   # (older archives are gzipped)
     if not os.path.exists(path): return ""
     if path.endswith(".gz"):
@@ -311,26 +318,39 @@ def sec_unit():
         finally:
             hk.SHARED = old_shared
 
-    # _shared/AGENTS.md is hobkin's: an upgrade replaces a different one (kept as .old); an agent's own is untouched
+    # The persona is built in, never written down: a _shared/AGENTS.md (the copy older hobkins wrote) is removed if it's
+    # just hobkin's, else set aside as .old (said once); _shared/HOUSE.md (the house rules) comes right after the persona;
+    # an agent's own AGENTS.md replaces the persona
     with tempfile.TemporaryDirectory() as td:
         old_shared = hk.SHARED
         hk.SHARED = os.path.join(td, "shared")
         os.makedirs(os.path.join(td, "agent"))
         try:
             hk.ensure_shared()
-            fresh = open(os.path.join(hk.SHARED, "AGENTS.md")).read() == hk.DEFAULT_AGENTS_MD
+            fresh = not os.path.exists(os.path.join(hk.SHARED, "AGENTS.md"))
+            with open(os.path.join(hk.SHARED, "AGENTS.md"), "w") as f: f.write(hk.DEFAULT_AGENTS_MD)
+            hk.ensure_shared()
+            copy_gone = not os.path.exists(os.path.join(hk.SHARED, "AGENTS.md")) and not os.path.exists(os.path.join(hk.SHARED, "AGENTS.md.old"))
             with open(os.path.join(hk.SHARED, "AGENTS.md"), "w") as f: f.write("# My hand-edited persona\n")
-            with open(os.path.join(td, "agent", "AGENTS.md"), "w") as f: f.write("# This agent's own\n")
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
                 hk.ensure_shared()
-                hk.ensure_shared()                                   # a second start: nothing more to replace
-            shared = open(os.path.join(hk.SHARED, "AGENTS.md")).read()
+                hk.ensure_shared()                                   # a second start: nothing more to set aside
             kept = open(os.path.join(hk.SHARED, "AGENTS.md.old")).read()
-            own = open(os.path.join(td, "agent", "AGENTS.md")).read()
-            check("[prompt] an upgrade replaces a different _shared/AGENTS.md (old text kept as .old, said once); an agent's own stays",
-                  fresh and shared == hk.DEFAULT_AGENTS_MD and kept == "# My hand-edited persona\n" and own == "# This agent's own\n"
-                  and err.getvalue().count("replaced") == 1, (fresh, kept, own, err.getvalue()))
+            check("[prompt] the persona is never written down; an old _shared/AGENTS.md goes (hobkin's copy) or is set aside as .old (said once)",
+                  fresh and copy_gone and kept == "# My hand-edited persona\n" and not os.path.exists(os.path.join(hk.SHARED, "AGENTS.md"))
+                  and err.getvalue().count("set ") == 1, (fresh, copy_gone, kept, err.getvalue()))
+            ag = hk.Agent.__new__(hk.Agent)
+            ag.dir = os.path.join(td, "agent"); ag.p = lambda n: os.path.join(ag.dir, n)
+            with open(os.path.join(hk.SHARED, "HOUSE.md"), "w") as f: f.write("# House rules\nNo hunting.\n")
+            with open(os.path.join(hk.SHARED, "AGENTS.md"), "w") as f: f.write("# Stale shared persona\n")   # (never read)
+            with open(os.path.join(td, "agent", "NOTES.md"), "w") as f: f.write("# This agent's notes\n")
+            files = ag.prompt_files()
+            with open(os.path.join(td, "agent", "AGENTS.md"), "w") as f: f.write("# This agent's own\n")
+            own = dict(ag.prompt_files())["AGENTS.md"]
+            check("[prompt] the built-in persona, then HOUSE.md (the house rules), then the rest; an agent's own AGENTS.md replaces the persona",
+                  [n for n, _ in files] == ["AGENTS.md", "HOUSE.md", "NOTES.md"] and files[0][1] == hk.DEFAULT_AGENTS_MD
+                  and "No hunting" in files[1][1] and own == "# This agent's own\n", ([n for n, _ in files], own))
         finally:
             hk.SHARED = old_shared
 
@@ -1561,7 +1581,7 @@ def sec_own_files():
     run("chat", "s1", input="hello again\n")
     sp = ctx(hs + "/s1")[0]["content"]
     check("[self] the system prompt says where its files are and how its instructions work", "# Your own files" in sp
-          and hs + "/s1" in sp and "Changes apply on your next step" in sp and "edit (or create) the file in your folder" in sp, sp[:300])
+          and hs + "/s1" in sp and "Changes apply on your next step" in sp and "edit (or create) a file in your folder" in sp and "HOUSE.md is the house rules" in sp, sp[:300])
     check("[self] it knows its past is searchable: the archive, gzipped, zgrep", "Your past is searchable" in sp
           and "zgrep" in sp and "archive/" in sp, sp[-1500:])
     check("[self] it knows its own source is the truth about it, and how to find its way around it",
@@ -3062,9 +3082,9 @@ def sec_friction():
     check("[compact] an idle /compact doesn't wake the model", ctx(d)[-1]["role"] == "user"
           and "nothing in progress" in json.dumps(ctx(d)[-1]), json.dumps(ctx(d)[-1])[:300])
     sysp = json.loads(open(d + "/context.jsonl").readline())["content"]
-    check("[prompt] hobkin's tool guide is in the prompt once, from the code; AGENTS.md is the persona",
+    check("[prompt] hobkin's tool guide is in the prompt once, from the code; the persona is built in (no _shared/AGENTS.md)",
           sysp.count("# Your tools, and what they're good for") == 1 and "# How you are" in sysp
-          and "what they're good for" not in open(os.path.dirname(d) + "/_shared/AGENTS.md").read())
+          and "what they're good for" not in hk_default_agents() and not os.path.exists(os.path.dirname(d) + "/_shared/AGENTS.md"))
     say(d, "/status"); wait_for(d, "context:")
     check("[status] /status reads as words", "drive: off" in outt(d), outt(d)[-300:])
     p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)

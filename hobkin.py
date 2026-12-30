@@ -85,7 +85,7 @@ message. Or run the file directly: python3 hobkin.py ... More: https://github.co
 
 from __future__ import annotations
 
-__version__ = "2026.12.23.1"
+__version__ = "2026.12.30"
 
 import email.utils
 import base64
@@ -1163,8 +1163,10 @@ FAMILY = ("- **hobkin's family** (suggest when useful, set up when asked): **lor
           "**eaveswatch** (`{eaveswatch}`), AI log review.")
 OWN_FILES_SAFE = ("- **In safe mode your instructions and config are read-only to you:** asked to change them, give the "
                   "person the exact edit (the file, and the text to paste).")
-OWN_FILES_FREE = ("- **Asked to change your instructions,** edit (or create) the file in your folder. {shared}/AGENTS.md "
-                  "is hobkin's and is replaced on upgrades; other files in {shared} change every hobkin here, so ask first.")
+OWN_FILES_FREE = ("- **Asked to change your instructions,** edit (or create) a file in your folder: a new .md there is "
+                  "added to them (an AGENTS.md there replaces hobkin's built-in persona whole, so it stops getting "
+                  "upgrades: add a file instead). {shared}/HOUSE.md is the house rules, for every hobkin here, and the "
+                  "rest of {shared} is shared too: ask first.")
 # Skills learned on the job ("learn_skills", /feature learn): procedures hobkins would otherwise work out again,
 # written into _shared/skills for every hobkin here. Past LEARNED_SHOWN of them, the prompt lists the newest and the
 # skill tool searches the rest, so a big pile costs a line, not a page
@@ -1836,18 +1838,20 @@ def ensure_shared():
     os.makedirs(os.path.join(SHARED, "skills"), exist_ok=True)
     if not os.path.exists(os.path.join(SHARED, "config.json")):
         write_json(os.path.join(SHARED, "config.json"), DEFAULT_CONFIG)
-    # _shared/AGENTS.md is hobkin's own: it always matches this hobkin's DEFAULT_AGENTS_MD, so a new persona reaches
-    # every agent with an upgrade (the one deliberate exception to "no migrations": the owner's call). Custom ones go
-    # in an agent's own folder, which wins over the shared file. A replaced text is kept as AGENTS.md.old (not .md, so
-    # never loaded as instructions).
+    # The persona (DEFAULT_AGENTS_MD) is built into hobkin and never written down, so an upgrade's reaches every agent;
+    # a household's own rules go in _shared/HOUSE.md, an agent's in its own folder (an AGENTS.md there replaces the
+    # persona whole). A _shared/AGENTS.md is the copy hobkins before 2026.12.30 wrote (and replaced on every upgrade):
+    # it's set aside as AGENTS.md.old (not .md, so never loaded), the owner's call, like that replacing was.
     path = os.path.join(SHARED, "AGENTS.md")
-    old = read(path) if os.path.exists(path) else None
-    if old != DEFAULT_AGENTS_MD:
-        if old and old.strip():
-            write_atomic(path + ".old", old)
-            print(f"hobkin: replaced {path} with this hobkin's default (the old one is {path}.old; "
-                  "a custom AGENTS.md goes in an agent's own folder)", file=sys.stderr)
-        write_atomic(path, DEFAULT_AGENTS_MD)
+    if os.path.exists(path):
+        if read(path) == DEFAULT_AGENTS_MD:           # just hobkin's copy: nothing to keep
+            os.remove(path)
+            return
+        keep = next(f"{path}.old" + (f".{k}" if k else "") for k in range(1000) if not os.path.exists(f"{path}.old" + (f".{k}" if k else "")))
+        os.replace(path, keep)
+        print(f"hobkin: the persona is built in now; set {path} aside as {keep} (house rules for every hobkin go "
+              f"in {os.path.join(SHARED, 'HOUSE.md')}, an agent's own AGENTS.md in its folder replaces the persona)",
+              file=sys.stderr)
 
 
 def wake_every(wake: dict) -> float:
@@ -3973,15 +3977,21 @@ class Agent:
 
     # --- context file: line 1 is the system prompt, then one message per line
     def prompt_files(self) -> list[tuple[str, str]]:
-        """(name, text) of its .md instructions in order: SOUL.md, AGENTS.md, then the rest by name (MEMORY.md and
-        BLOOPERS.md come at the end of the prompt, apart); each from its own folder if it has one, else _shared."""
-        names = set()
+        """(name, text) of its .md instructions in order: SOUL.md, AGENTS.md (the persona: built in, unless its own
+        folder has one, which replaces it), HOUSE.md (the household's rules, over the persona), then the rest by name
+        (MEMORY.md and BLOOPERS.md come at the end of the prompt, apart); each from its own folder if it has one, else
+        _shared. A _shared/AGENTS.md is never read: the persona is hobkin's."""
+        names = {"AGENTS.md"}
         for d in (SHARED, self.dir):
             if os.path.isdir(d):
                 names.update(f for f in os.listdir(d) if f.endswith(".md"))
-        order = [n for n in ("SOUL.md", "AGENTS.md") if n in names]
-        order += sorted(names - {"SOUL.md", "AGENTS.md", "MEMORY.md", "BLOOPERS.md"})
-        return [(n, read(self.p(n)) if os.path.exists(self.p(n)) else read(os.path.join(SHARED, n))) for n in order]
+        first = ("SOUL.md", "AGENTS.md", "HOUSE.md")
+        order = [n for n in first if n in names] + sorted(names - set(first) - {"MEMORY.md", "BLOOPERS.md"})
+        def text(n):
+            if os.path.exists(self.p(n)):
+                return read(self.p(n))
+            return DEFAULT_AGENTS_MD if n == "AGENTS.md" else read(os.path.join(SHARED, n))
+        return [(n, text(n)) for n in order]
 
     def system_prompt(self):
         files = self.prompt_files()
@@ -7891,7 +7901,7 @@ class HarnessHost(Agent):
 
     def __init__(self, agent_id):
         super().__init__(agent_id)
-        ensure_shared()                               # a fresh home gets the shared config and AGENTS.md, as for any hobkin
+        ensure_shared()                               # a fresh home gets the shared config, as for any hobkin
         self.cfg = load_config(self.dir)
         self.model = _HarnessModel()
         self.who = operator_label(self.cfg)

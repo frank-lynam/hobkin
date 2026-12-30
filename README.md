@@ -195,23 +195,28 @@ tmux, or a systemd user service.
 | `hobkin.log` | Start-up errors, when it was started in the background without systemd. |
 | `queue`, `lock` | Messages sent while it was stopped; the process lock. |
 
-`~/.hobkins/_shared/` holds what all agents share: `config.json`, `AGENTS.md` (how
-to work as a hobkin: who it is, what its people care about, and what its tools are
-good for; no routine, unless guided mode adds one; **hobkin's own: it's replaced with the current default
-whenever hobkin starts and finds it different**, the previous text kept as `AGENTS.md.old`; for a custom
-persona, put an `AGENTS.md` in an agent's own folder, which replaces the shared one), an optional `SOUL.md`,
+`~/.hobkins/_shared/` holds what all agents share: `config.json`, an optional `HOUSE.md` (**the house
+rules**: your own rules for every hobkin here, read right after the persona), an optional `SOUL.md`,
 any other `.md` instructions, `secrets.env`, `keys/` (API keys from setup, readable
 only by you) and `skills/`. `~/.hobkins/_incidents/` holds shared incidents' holds.
 
 **The system prompt** is:
 
-1. `SOUL.md`, then `AGENTS.md`, then the other `.md` files in name order;
+1. `SOUL.md`, then the persona (`AGENTS.md`), then `HOUSE.md`, then the other `.md` files in name order;
 2. hobkin's guide to its own tools (in the code, `TOOL_GUIDE`, so it changes with them);
 3. the list of skills (see below);
 4. `MEMORY.md`.
 
 `AGENTS.md` is the persona: how a hobkin is and works, nothing about hobkin's own tools, so it goes with a
 hobkin to another harness too (`hobkin persona`, below).
+
+**The persona is built into hobkin** (`DEFAULT_AGENTS_MD`) and never written to disk, so an upgrade's
+persona reaches every agent with nothing to migrate. Change how your hobkins work with **house rules**:
+`_shared/HOUSE.md` for all of them, or any `.md` in one agent's folder for that one, read after the
+persona (later words win). An `AGENTS.md` in an agent's own folder replaces the persona whole, and that
+agent stops getting persona upgrades, so it's for the rare agent that should be someone else. (Hobkins
+before 2026.12.30 wrote `_shared/AGENTS.md`; on start a copy that's just hobkin's is removed, and any
+other is set aside as `AGENTS.md.old`, never read.)
 
 Each `.md` file is taken from the agent's folder if it has one, otherwise from
 `_shared/`. The prompt is rebuilt every turn, so edits take effect on the next one.
@@ -1073,9 +1078,9 @@ workspace, and the field lore.
 
 The system prompt tells each agent where its files are and how its instructions work: the `.md`
 files in `_shared/` and in its own folder (its own replaces the shared one of the same name), read
-again for every step. Asked to "update your AGENTS.md", it edits the file in its own folder
-(`_shared/AGENTS.md` is hobkin's and replaced on upgrades; it asks before touching the rest of `_shared/`,
-which changes every hobkin on the machine). In safe mode its
+again for every step. Asked to change how it works, it adds or edits a file in its own folder
+(not an `AGENTS.md`, which would replace the built-in persona; it asks before touching `_shared/`,
+`HOUSE.md` and the rest, which change every hobkin on the machine). In safe mode its
 instructions and config are read-only to it, so it hands you the exact edit instead. Any change to
 an instruction file, its own or a person's, is shown in the chat with the diff.
 
@@ -1339,7 +1344,7 @@ carries a line telling it to check the open items in its memory against the real
 (the PR, the ticket, the run) and drop what's done, asking briefly about anything it can't
 check (the instructions also have it write each open item with how to tell it's done); an
 agent that says what it'll do next and then stops is told to do it, one that stops with goal steps unticked is pushed on, and someone waiting for an
-answer gets one. All of it is plain text in hobkin.py and AGENTS.md, so rein it in as you like (in an agent's own `AGENTS.md`: the shared one follows hobkin's default).
+answer gets one. All of it is plain text in hobkin.py and AGENTS.md, so rein it in as you like (house rules in `_shared/HOUSE.md`, or a file in one agent's folder: the persona itself is built in).
 
 ## As a hearthboard worker
 
