@@ -621,6 +621,17 @@ def sec_front_desk():
     same = fd and len(reqs) > fd[-1] + 1 and reqs[fd[-1]]["messages"][:-1] == reqs[fd[-1] + 1]["messages"][:len(reqs[fd[-1]]["messages"]) - 1]
     check("[front desk] its request is the worker's conversation plus the message (a local KV cache is reused)", same,
           [len(r["messages"]) for r in reqs[-3:]])
+    # told the command is the wrong thing, the front desk stops it at once ([INTERRUPT], not shown) and the worker hears why
+    t0 = time.time()
+    say(d, "run: sleep 30; echo never-printed")
+    wait_for(d, "$> sleep 30"); time.sleep(1)
+    say(d, "STOP-IT, that's the wrong folder")
+    wait_for(d, "front desk stopped the running command", 15)
+    wait_for(d, "interrupted", 15)
+    out = open(d + "/out").read()
+    check("[front desk] asked to stop, it stops the running command at once ([INTERRUPT] hidden), and says so",
+          time.time() - t0 < 20 and "Stopping it now." in out and "[INTERRUPT]" not in out.split("STOP-IT")[-1]
+          and "\n    never-printed" not in out, out[-600:])
     p.send_signal(signal.SIGTERM); p.wait(STOP_TIMEOUT)
 
 
@@ -3020,6 +3031,17 @@ def sec_buckets():
               ok and "hi-42" in seg and "No such file" in seg and "__HOBKIN_DONE" not in seg.split("[exit code")[0], seg[:300])
         say(d, 'call: pane {"target": "%9999", "command": "true"}')
         check("[pane] a pane that isn't there is refused at once", until(lambda: "No pane '%9999'" in ctxt(d), 15))
+        # shell_pane: the bash tool itself runs in the pane (its live shell), multi-line commands too, exit codes back
+        p2, a2, d2 = start(free_home("shellpane", extra={"shell_pane": pane}))
+        say(d2, "run: export HB_PANE_VAR=kept; echo first-$((20+1))")
+        ok1 = until(lambda: "first-21" in ctxt(d2), 30)
+        say(d2, 'call: bash {"command": "echo $HB_PANE_VAR\\nfalse"}')
+        ok2 = until(lambda: "[exit code 1]" in ctxt(d2), 30)
+        seg = ctxt(d2)[ctxt(d2).rfind("first-21"):]
+        check("[pane] shell_pane: bash runs in the pane, its shell kept between commands, multi-line, exit codes back; the prompt says so",
+              ok1 and ok2 and "kept" in seg and "__HOBKIN_DONE" not in seg.split("[exit code")[0]
+              and f"Your bash runs in tmux pane {pane}" in ctx(d2)[0]["content"], seg[:300])
+        p2.send_signal(signal.SIGTERM); p2.wait(STOP_TIMEOUT)
         # a program that isn't a shell (here python's REPL; sqlplus in life) gets what's sent typed as it is, no end
         # marker, lines and all, done when its prompt comes back; and a pane can be named
         subprocess.run(["tmux", "send-keys", "-t", pane, "python3 -q", "Enter"]); time.sleep(1.5)

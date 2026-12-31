@@ -270,6 +270,10 @@ do with it, the way a work tracker's API would:
   Ollama, vLLM) reuses its KV cache, and it's never sent alongside the agent's
   own model calls, so one server slot is enough. A message that arrives while
   the model is mid-reply is answered as soon as that reply is done.
+  If what you wrote makes the running command the wrong thing ("stop, wrong
+  folder"), the front desk stops it at once, as `/interrupt` would, and the agent
+  changes course. Only a message sent to it directly can do that, not one on a
+  board, which could be anyone's.
   **A tracker's chat too, as quick as this terminal:** with an `inbox` in config
   and `"deliver": true` (`--hearthboard` sets it up), hobkin listens to it all the
   time. A message there goes into the conversation at once, even mid-task, as
@@ -698,6 +702,11 @@ default; the agent can ask for any longer timeout on a command),
   says the pane is running something other than a shell; the agent says `raw: true`
   for one inside ssh. `title` names a pane, for the agent's own reference. Chat
   shows pane calls only from its `tools` level, like the rest.
+- **`"shell_pane": "%3"`** (config, with tmux, not in safe mode) makes the agent's
+  own `bash` run in that pane: its live shell, so `cd`, variables and an ssh session
+  there carry over between commands, multi-line commands work, and you watch every
+  command as it types. The prompt tells the agent so. A timeout, `/interrupt` or a
+  stopping hobkin sends the pane Ctrl-C.
 - **Aliases** (`"aliases": {"python3": "python3.12"}` in config.json): a command
   under another name for the agent's own commands (bash, jobs, sessions, its tools),
   for a machine whose python3 isn't the one to use, so it needn't remember. Each is
