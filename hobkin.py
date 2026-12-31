@@ -227,6 +227,9 @@ DEFAULT_CONFIG = {
     # Landlock goes; hobkin won't start if it can't sandbox at all). true, or {"network": true} to let
     # commands use the network.
     "safe_mode": False,
+    # Run bash commands directly inside a live tmux pane (e.g. "%3" or "main:1.0") instead of spawning a
+    # fresh subshell: the hobkin uses `bash` normally and shares that pane's live shell, ssh session, or env.
+    "shell_pane": None,
     # Answer messages that arrive while a command runs, straight away, without stopping the work (the
     # "front desk"): one model call with the worker's own conversation, so a local server's KV cache is
     # reused, and never alongside the worker's own calls. false: they wait for the command to finish.
@@ -343,7 +346,7 @@ CONFIG_TYPES = {"model": (str, type(None)), "models": dict, "operator": (str, ty
                 "skill_dirs": list,
                 "heartbeat_seconds": (int, float), "announce_first": dict, "announce_delay": (int, float),
                 "daily_budget_usd": (int, float, type(None)), "web": dict, "drive_max_pushes": int,
-                "fallback_models": list, "rate_limit_switch_after": (int, float, type(None)), "tmux_session": (str, type(None)), "alert_command": (str, type(None)), "safe_mode": (bool, dict), "front_desk": bool,
+                "fallback_models": list, "rate_limit_switch_after": (int, float, type(None)), "tmux_session": (str, type(None)), "shell_pane": (str, type(None)), "alert_command": (str, type(None)), "safe_mode": (bool, dict), "front_desk": bool,
                 "inbox": (dict, type(None)), "live": (dict, type(None)), "wake": (dict, type(None)), "notify": (dict, type(None)),
                 "break_glass": (dict, type(None)), "chores": (dict, type(None)), "chore_dirs": list,
                 "host": (str, type(None)), "ssh": (str, type(None)), "brownie": (dict, type(None)),
@@ -1042,7 +1045,10 @@ CONTEXT_HALF = ("[hobkin: your context is {pct}% full. At the next good moment (
 # The front desk: what the agent is asked when someone writes while one of its commands is still running
 FRONT_DESK = ("[hobkin: {who} just wrote to you{where}, {stamp}, while that is still running:]\n{text}\n[hobkin: answer them "
               "now, briefly, in plain text: where you are with the work, or the answer if you know it. You can't run "
-              "anything for this reply, and the command keeps going. If it needs work or changes your plan, say "
+              "anything for this reply, and the command keeps going unless you interrupt it. If what they said means "
+              "the running command is now the wrong thing, wasted work, or they want it stopped right away, put "
+              "[INTERRUPT] on the very first line of your reply (it won't be shown to them) and hobkin will interrupt "
+              "the running command immediately so you can pivot. Otherwise, if it needs work or changes your plan, say "
               "you'll take it up when this step's done.]")
 STILL_RUNNING = "(still running: not finished yet)"
 FRONT_DESK_DONE = ("[While that ran, {who} wrote{where} and you answered straight away{posted}:]\n{who}: {text}\n"
@@ -4381,7 +4387,15 @@ class Agent:
             self.log("hobkin", f"front desk couldn't answer ({e}); the message waits for this step to finish")
             return None
         self.count_cost()
-        return "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip() or None
+        reply = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+        if not reply:
+            return None
+        m = re.match(r"^\s*\[INTERRUPT\]\s*", reply, re.IGNORECASE)
+        if m:
+            self.interrupt = True
+            self.log("hobkin", "front desk interrupted the running command")
+            reply = reply[m.end():].strip() or "Stopping that now."
+        return reply
 
     def front_desk(self) -> None:
         """Messages sent here directly while a command runs: answered now (see front_desk_reply)."""
@@ -5045,6 +5059,8 @@ class Agent:
         timeout = max(1, int(timeout or self.cfg["bash_timeout"]))   # the agent can ask for any length
         if self.host():
             return self.run_bash_remote(command, timeout, reset)
+        if self.cfg.get("shell_pane") and self.panes_ok():
+            return self.run_bash_pane(str(self.cfg["shell_pane"]), command, timeout, reset)
         state_dir = self.p("shell") if self.safe else self.dir      # safe mode: a folder its commands may write
         state_file, cwd_file = os.path.join(state_dir, "shell.sh"), os.path.join(state_dir, ".cwd")
         if reset:
@@ -7591,6 +7607,13 @@ class Agent:
                 if m or time.time() >= end or self.stop or self.interrupt:
                     break
                 self.poll_input(0.3)
+                if self.pending and self.cfg.get("front_desk", True):
+                    self.front_desk()
+                inbox = self.cfg.get("inbox")
+                if inbox and self.cfg.get("front_desk", True) and self.board_delivers() and self.board_q:
+                    self.board_front_desk()
+            if self.interrupt and not done.search(text):
+                self.tmux_run("send-keys", "-t", target, "C-c")
         finally:
             self.busy(None)
         typed = text.rfind(f"DONE {nonce}")                  # the command as typed: its output starts after it
@@ -7602,6 +7625,67 @@ class Agent:
             out = out[:m.start()].rstrip("\n")
             return f"{head}\n{clip(out, keep // 2, keep // 2)}\n[exit code {code}]", code != 0
         return self.pane_waiting(head, out, inp), False
+
+    def run_bash_pane(self, target: str, command: str, timeout: int, reset: bool = False) -> ToolResult:
+        """Run a `bash` tool command directly inside a configured tmux pane (`shell_pane`), so the hobkin uses
+        the pane as its native shell (supporting multi-line commands, live shell state, front-desk replies, and
+        C-c interrupts)."""
+        target = target.strip()
+        r = self.tmux_run("display", "-p", "-t", target, "#{pane_id}\t#{pane_current_command}")
+        if not target or r.returncode or not r.stdout.startswith("%"):
+            return f"shell_pane {target!r} is not available: {r.stderr.strip() or 'pane not found'}", True
+        self.log("$", ("(reset) " if reset else "") + f"[pane {target}] " + command)
+        self.busy(f"running `{clip(' '.join(command.split()), 50, 0)}`")
+        self.interrupt = False
+        if reset:
+            self.tmux_run("send-keys", "-t", target, "C-c")
+            self.tmux_run("send-keys", "-t", target, "-l", f"cd {shlex.quote(self.work)}")
+            self.tmux_run("send-keys", "-t", target, "Enter")
+        nonce = secrets.token_hex(4)
+        body = command.rstrip()
+        if "\n" in body:
+            b64 = base64.b64encode(body.encode()).decode("ascii")
+            line = f'eval "$(printf \'%s\' {shlex.quote(b64)} | base64 -d)"; printf \'\\n__HOBKIN_%s_%s__ %s\\n\' DONE {nonce} "$?"'
+        else:
+            line = f"{body}; printf '\\n__HOBKIN_%s_%s__ %s\\n' DONE {nonce} \"$?\""
+        self.tmux_run("send-keys", "-t", target, "-l", line)
+        self.tmux_run("send-keys", "-t", target, "Enter")
+        done = re.compile(re.escape(PANE_DONE.format(nonce=nonce)) + r" (\d+)")
+        screen = lambda back: self.tmux_run("capture-pane", "-p", "-J", "-t", target, "-S", str(back)).stdout.rstrip()
+        end, reason, text = time.time() + float(timeout), None, ""
+        try:
+            while True:
+                text = screen("-")
+                if done.search(text):
+                    break
+                self.poll_input(0.3)
+                if self.pending and self.cfg.get("front_desk", True):
+                    self.front_desk()
+                inbox = self.cfg.get("inbox")
+                if inbox and self.cfg.get("front_desk", True) and self.board_delivers() and self.board_q:
+                    self.board_front_desk()
+                if self.stop:
+                    reason = "interrupted: hobkin is stopping"
+                elif self.interrupt:
+                    reason = "interrupted by the operator"
+                elif time.time() >= end:
+                    reason = f"timed out after {timeout}s"
+                if reason:
+                    self.tmux_run("send-keys", "-t", target, "C-c")
+                    break
+        finally:
+            self.busy(None)
+        typed = text.rfind(f"DONE {nonce}")
+        out = text[text.find("\n", typed) + 1:] if typed >= 0 and "\n" in text[typed:] else text
+        m = done.search(out)
+        keep = int(self.cfg["output_limit"])
+        if m:
+            code = int(m.group(1))
+            out = out[:m.start()].rstrip("\n")
+            res = clip(out, keep // 2, keep // 2)
+            return (f"{res}\n[exit code {code}]" if code else (res or "(no output)")), code != 0
+        res = clip(out.strip(), keep // 2, keep // 2)
+        return (f"{res}\n[{reason}]" if res else f"[{reason}]"), True
 
     def pane_raw(self, target: str, head: str, command: str, inp: dict, screen) -> ToolResult:
         """Raw typing into a pane: each line typed and entered as given (no marker: SQL or a REPL would choke on
