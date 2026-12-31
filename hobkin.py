@@ -85,7 +85,7 @@ message. Or run the file directly: python3 hobkin.py ... More: https://github.co
 
 from __future__ import annotations
 
-__version__ = "2026.12.30"
+__version__ = "2026.12.30.1"
 
 import email.utils
 import base64
@@ -1045,11 +1045,12 @@ CONTEXT_HALF = ("[hobkin: your context is {pct}% full. At the next good moment (
 # The front desk: what the agent is asked when someone writes while one of its commands is still running
 FRONT_DESK = ("[hobkin: {who} just wrote to you{where}, {stamp}, while that is still running:]\n{text}\n[hobkin: answer them "
               "now, briefly, in plain text: where you are with the work, or the answer if you know it. You can't run "
-              "anything for this reply, and the command keeps going unless you interrupt it. If what they said means "
-              "the running command is now the wrong thing, wasted work, or they want it stopped right away, put "
-              "[INTERRUPT] on the very first line of your reply (it won't be shown to them) and hobkin will interrupt "
-              "the running command immediately so you can pivot. Otherwise, if it needs work or changes your plan, say "
-              "you'll take it up when this step's done.]")
+              "anything for this reply, and the command keeps going{interrupt}. If it needs work or changes your plan, "
+              "say you'll take it up when this step's done.]")
+# Only a message sent here directly (your operator's) may stop the command: one on a board could be anyone's
+FRONT_DESK_INTERRUPT = (" unless you stop it: if what they said makes it the wrong thing or wasted work, or they want "
+                        "it stopped, put [INTERRUPT] alone on your reply's first line (they won't see it) and hobkin "
+                        "stops it at once, so you can change course")
 STILL_RUNNING = "(still running: not finished yet)"
 FRONT_DESK_DONE = ("[While that ran, {who} wrote{where} and you answered straight away{posted}:]\n{who}: {text}\n"
                    "you: {reply}\n[If they asked for something, do it now, or fold it into your goal (a subgoal, or revise).]")
@@ -4011,6 +4012,10 @@ class Agent:
                  "are automatic."]
         parts += [text.strip() for _, text in files if text.strip()]
         parts.append(TOOL_GUIDE.strip())
+        if self.cfg.get("shell_pane") and self.panes_ok():
+            parts.append(f"- **Your bash runs in tmux pane {self.cfg['shell_pane']}** (config \"shell_pane\"): its live shell, "
+                         "so cd, variables and an ssh session there carry over, and whoever watches it sees your commands. "
+                         "Leave it at a shell prompt.")
         safe = getattr(self, "safe", None) or getattr(self, "safe_remote", False)
         if getattr(self, "lore", None):
             lore = "- **The field lore is on:** the `field_lore` tool."
@@ -4378,7 +4383,8 @@ class Agent:
         if not calls or self.model.blocked_until() > time.time() or self.over_budget():
             return None
         ask = [{"type": "tool_result", "tool_use_id": b["id"], "content": STILL_RUNNING} for b in calls]
-        ask.append({"type": "text", "text": FRONT_DESK.format(who=who, where=where, stamp=self.stamp(), text=text)})
+        ask.append({"type": "text", "text": FRONT_DESK.format(who=who, where=where, stamp=self.stamp(), text=text,
+                                                              interrupt="" if where else FRONT_DESK_INTERRUPT)})
         try:
             blocks, _, _ = self.model.call(self.system_prompt(), self.messages + [{"role": "user", "content": ask}],
                                            min(self.max_output() or 1000, 1000) if self.max_output() else None,
@@ -4392,9 +4398,10 @@ class Agent:
             return None
         m = re.match(r"^\s*\[INTERRUPT\]\s*", reply, re.IGNORECASE)
         if m:
-            self.interrupt = True
-            self.log("hobkin", "front desk interrupted the running command")
             reply = reply[m.end():].strip() or "Stopping that now."
+            if not where:                                     # (a board message can't stop it: see FRONT_DESK_INTERRUPT)
+                self.interrupt = True
+                self.log("hobkin", f"front desk stopped the running command ({who} asked)")
         return reply
 
     def front_desk(self) -> None:
